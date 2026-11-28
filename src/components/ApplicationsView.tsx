@@ -12,6 +12,7 @@ import {
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { db } from '../db/database';
+import { UserProfileCard } from './profile/UserProfileCard';
 
 const applications = [
   {
@@ -105,6 +106,8 @@ export const ApplicationsView: React.FC = () => {
           </div>
         </div>
       </header>
+
+      <UserProfileCard variant="full" />
 
       {operationError && (
         <p role="alert" className="rounded-xl bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 dark:bg-rose-950/40 dark:text-rose-300">

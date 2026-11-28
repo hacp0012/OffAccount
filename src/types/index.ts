@@ -133,6 +133,7 @@ export interface AppSettings {
   lastBackupDate?: string;
   shoppingUnits?: string[];
   pinnedApplications?: string[];
+  ownerUserId?: string;
 }
 
 export interface Category {

@@ -2,6 +2,7 @@ import React, { useState, useRef } from 'react';
 import {
   exportDatabaseToJSON,
   importDatabaseFromJSON,
+  formatDateTime,
 } from '../../utils/formatters';
 import { resetDatabaseToBlank, seedDemoData } from '../../db/database';
 import {
@@ -24,10 +25,13 @@ import {
   BookOpen,
   Bell,
   Info,
+  Cloud,
 } from 'lucide-react';
 import { SUPPORTED_CURRENCIES } from '../../utils/currencies';
 import { useAppCurrency } from '../../context/CurrencyContext';
 import { useTheme, type ThemeMode } from '../../context/ThemeContext';
+import { useAuth } from '../../context/AuthContext';
+import { useCloudSync } from '../../context/CloudSyncContext';
 import { ConfirmModal } from '../ConfirmModal';
 import { Modal } from '../Modal';
 import { P2PSyncSettings } from './P2PSyncSettings';
@@ -46,6 +50,8 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
   const { currency, currencyInfo, setCurrency } = useAppCurrency();
   const { theme, resolvedTheme, setTheme } = useTheme();
+  const { user, isAuthenticated } = useAuth();
+  const { lastSyncedAt, status: cloudSyncStatus } = useCloudSync();
   const navigate = useNavigate();
   const location = useLocation();
   const isAdvanced = location.pathname === '/settings/advanced';
@@ -425,6 +431,29 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
 
       <button
         type="button"
+        onClick={() => navigate('/settings/cloud-sync')}
+        className="w-full p-3 sm:p-3.5 rounded-2xl bg-white dark:bg-slate-900 shadow-xs flex items-center justify-between text-left hover:bg-emerald-50/50 dark:hover:bg-slate-800 transition cursor-pointer"
+      >
+        <span className="flex items-center gap-3 min-w-0">
+          <Cloud className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0" />
+          <span className="min-w-0">
+            <span className="block text-sm font-bold text-slate-900 dark:text-white">Synchronisation Cloud</span>
+            <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+              {isAuthenticated && user
+                ? cloudSyncStatus === 'syncing'
+                  ? `Synchronisation en cours (${user.email})…`
+                  : lastSyncedAt
+                    ? `${user.email} · Dernière synchro : ${formatDateTime(lastSyncedAt)}`
+                    : `Connecté (${user.email}) · Gérer la synchronisation Zenbase`
+                : 'Sauvegardez et synchronisez vos données via Zenbase'}
+            </span>
+          </span>
+        </span>
+        <ArrowRight className="w-5 h-5 text-emerald-700 dark:text-emerald-400 shrink-0" />
+      </button>
+
+      <button
+        type="button"
         onClick={() => navigate('/settings/notifications')}
         className="w-full p-3 sm:p-3.5 rounded-2xl bg-white dark:bg-slate-900 shadow-xs flex items-center justify-between text-left hover:bg-emerald-50/50 dark:hover:bg-slate-800 transition cursor-pointer"
       >
@@ -460,7 +489,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
       >
         <span>
           <span className="block text-sm font-bold text-slate-900 dark:text-white">Paramètres avancés</span>
-          <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5">Synchronisation, sauvegardes et réinitialisation</span>
+          <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5">Synchronisation P2P, sauvegardes JSON et réinitialisation</span>
         </span>
         <ArrowRight className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
       </button>

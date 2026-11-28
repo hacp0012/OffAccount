@@ -36,6 +36,7 @@ export const Navigation: React.FC<NavigationProps> = ({
   const isDebtsActive = currentPath.startsWith("/debts");
   const isApplicationsActive =
     currentPath === "/applications" ||
+    currentPath === "/profile" ||
     currentPath.startsWith("/overview") ||
     currentPath.startsWith("/settings") ||
     currentPath.startsWith("/wishlist");

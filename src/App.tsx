@@ -23,12 +23,16 @@ import { ProductPricesView } from "./components/shopping/ProductPricesView";
 import { DebtsView } from "./components/debts/DebtsView";
 import { SettingsView } from "./components/settings/SettingsView";
 import { NotificationsSettingsView } from "./components/settings/NotificationsSettingsView";
+import { CloudSyncView } from "./components/settings/CloudSyncView";
 import { ReportsView } from "./components/reports/ReportsView";
 import { PresentationView } from "./components/PresentationView";
 import { UsageGuideView } from "./components/UsageGuideView";
 import { WishlistsView } from "./components/wishlist/WishlistsView";
+import { ProfileView } from "./components/profile/ProfileView";
 import { CurrencyProvider } from "./context/CurrencyContext";
 import { ThemeProvider } from "./context/ThemeContext";
+import { AuthProvider } from "./context/AuthContext";
+import { CloudSyncProvider } from "./context/CloudSyncContext";
 import { TransactionFormModal } from "./components/accounts/TransactionFormModal";
 import { TransferModal } from "./components/accounts/TransferModal";
 import { useDailyReminderScheduler } from "./hooks/useDailyReminder";
@@ -160,7 +164,9 @@ export default function App() {
   return (
     <ThemeProvider>
       <CurrencyProvider>
-        <HashRouter>
+        <AuthProvider>
+          <CloudSyncProvider>
+            <HashRouter>
           <div
             className={
               initializationStatus === "setup"
@@ -215,6 +221,7 @@ export default function App() {
                           <Route path="/" element={<Navigate to="/expenses" replace />} />
 
                           <Route path="/applications" element={<ApplicationsView />} />
+                          <Route path="/profile" element={<ProfileView />} />
                           <Route path="/wishlist" element={<WishlistsView />} />
                           <Route path="/exchange-rates" element={<CurrencyExchangeView />} />
 
@@ -296,6 +303,7 @@ export default function App() {
                           />
                           <Route path="/presentation" element={<PresentationView />} />
                           <Route path="/guide" element={<UsageGuideView />} />
+                          <Route path="/settings/cloud-sync" element={<CloudSyncView />} />
                           <Route path="/settings/notifications" element={<NotificationsSettingsView />} />
                           <Route
                             path="/reports"
@@ -325,7 +333,9 @@ export default function App() {
 
             <TransferModal isOpen={isTransferOpen} onClose={() => setIsTransferOpen(false)} accounts={accounts} />
           </div>
-        </HashRouter>
+            </HashRouter>
+          </CloudSyncProvider>
+        </AuthProvider>
       </CurrencyProvider>
     </ThemeProvider>
   );
