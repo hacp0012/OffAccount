@@ -1,4 +1,12 @@
 import { db, resetDatabaseToBlank } from '../db/database';
+import {
+  DELETED_CHECK_KEY_PREFIX,
+  DIRTY_FLAG_KEY_PREFIX,
+  PROFILE_CACHE_KEY_PREFIX,
+  runWithoutDirtyTracking,
+  SESSION_VERIFIED_KEY_PREFIX,
+  SYNC_CACHE_KEY_PREFIX,
+} from './localMutationTracker';
 
 export const TOKEN_STORAGE_KEY = 'offaccount_zenbase_token';
 export const USER_STORAGE_KEY = 'offaccount_zenbase_user';
@@ -44,11 +52,13 @@ export async function bindLocalDataOwner(userId: string): Promise<void> {
   }
 
   try {
-    const defaultConfig = await db.settings.get('default_config');
-    await db.settings.put({
-      id: CLOUD_OWNER_SETTING_ID,
-      defaultCurrency: defaultConfig?.defaultCurrency ?? 'FRw',
-      ownerUserId: userId,
+    await runWithoutDirtyTracking(async () => {
+      const defaultConfig = await db.settings.get('default_config');
+      await db.settings.put({
+        id: CLOUD_OWNER_SETTING_ID,
+        defaultCurrency: defaultConfig?.defaultCurrency ?? 'FRw',
+        ownerUserId: userId,
+      });
     });
   } catch {
     // Ignore IndexedDB errors
@@ -73,9 +83,35 @@ export async function hasLocalBusinessData(): Promise<boolean> {
   return counts.some((count) => count > 0);
 }
 
+function removeKeysByPrefixes(storage: Storage, prefixes: string[], keepSuffix?: string): void {
+  const keysToRemove: string[] = [];
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (!key) continue;
+    for (const prefix of prefixes) {
+      if (key.startsWith(prefix) && (!keepSuffix || key !== `${prefix}${keepSuffix}`)) {
+        keysToRemove.push(key);
+        break;
+      }
+    }
+  }
+  for (const key of keysToRemove) {
+    storage.removeItem(key);
+  }
+}
+
+const ACCOUNT_CACHE_PREFIXES = [
+  LAST_SYNC_KEY_PREFIX,
+  DIRTY_FLAG_KEY_PREFIX,
+  SYNC_CACHE_KEY_PREFIX,
+  PROFILE_CACHE_KEY_PREFIX,
+  DELETED_CHECK_KEY_PREFIX,
+  SESSION_VERIFIED_KEY_PREFIX,
+];
+
 /**
- * Supprime toutes les clés `localStorage` liées à la session, à la synchronisation
- * et aux files d'attente d'un compte.
+ * Supprime toutes les clés `localStorage` et `sessionStorage` liées à la session,
+ * à la synchronisation, aux caches et aux files d'attente d'un compte.
  */
 export function clearAccountLocalStorageCaches(): void {
   try {
@@ -83,17 +119,13 @@ export function clearAccountLocalStorageCaches(): void {
     localStorage.removeItem(USER_STORAGE_KEY);
     localStorage.removeItem(LOCAL_DATA_OWNER_STORAGE_KEY);
     localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
+    removeKeysByPrefixes(localStorage, ACCOUNT_CACHE_PREFIXES);
+  } catch {
+    // Ignore private mode / storage errors
+  }
 
-    const keysToRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (key && key.startsWith(LAST_SYNC_KEY_PREFIX)) {
-        keysToRemove.push(key);
-      }
-    }
-    for (const key of keysToRemove) {
-      localStorage.removeItem(key);
-    }
+  try {
+    removeKeysByPrefixes(sessionStorage, ACCOUNT_CACHE_PREFIXES);
   } catch {
     // Ignore private mode / storage errors
   }
@@ -129,16 +161,13 @@ export async function ensureLocalStoreIsolatedForUser(
     await resetDatabaseToBlank();
     try {
       localStorage.removeItem(SYNC_QUEUE_STORAGE_KEY);
-      const keysToRemove: string[] = [];
-      for (let i = 0; i < localStorage.length; i++) {
-        const key = localStorage.key(i);
-        if (key && key.startsWith(LAST_SYNC_KEY_PREFIX) && key !== `${LAST_SYNC_KEY_PREFIX}${incomingUserId}`) {
-          keysToRemove.push(key);
-        }
-      }
-      for (const key of keysToRemove) {
-        localStorage.removeItem(key);
-      }
+      removeKeysByPrefixes(localStorage, ACCOUNT_CACHE_PREFIXES, incomingUserId);
+    } catch {
+      // Ignore storage errors
+    }
+
+    try {
+      removeKeysByPrefixes(sessionStorage, ACCOUNT_CACHE_PREFIXES, incomingUserId);
     } catch {
       // Ignore storage errors
     }

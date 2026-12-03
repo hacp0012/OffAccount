@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "zenbase-off-account": {
-      "serverUrl": "https://zenbase.bingo-dev.com/mcp",
+      "serverUrl": "https://zenbase.me/mcp",
       "headers": {
-        "X-Zenbase-Api-Key": "zb_sec_hDk0WP3ZDdAooOSTzk5vm3p0mmdnP8szwrqESNvB"
+        "X-Zenbase-Api-Key": "zb_sec_vrkicZLcnm3hjN8SSktSMKhJ4fLW9khqHx6tATG1"
       }
     }
   }

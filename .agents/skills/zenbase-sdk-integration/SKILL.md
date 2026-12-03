@@ -68,22 +68,33 @@ Every async SDK method returns `{ data, error, meta? }` instead of throwing on A
 
 ### Database (`zb.collection<T>(name)` / `zb.database`)
 - Supported `where` operators: `'=='`, `'='`, `'!='`, `'<>'`, `'>'`, `'>='`, `'<'`, `'<='`, `'contains'`, `'like'`, `'in'` (shorthands: `.whereIn(field, values)`, `.whereContains(field, value)`).
+- **Security Rules (RLS)**: When using `zb_pub_...`, structural DDL endpoints (`POST/DELETE /collections`, `PUT /schema`, `GET/PUT /rules`) require `zb_sec_...`, and CRUD calls are evaluated against the collection's security rules (`list` filters automatically via SQLite JSON1; forbidden calls return HTTP `403`). Ensure the user is signed in (`zb.auth`) and includes ownership fields (e.g., `user_id`) when required by rules. Consult `zenbase://docs/database-rules` for details.
 - `.limit(n)` is capped at `1000` server-side. Use `.paginate()` for UI lists.
 - `.update(id, partial)` merges top-level JSON keys by default. Use `.replace(id, fullDoc)` or `.update(id, fullDoc, true)` only when intentional full replacement is needed.
 - Binary fields in documents: use `ZenbaseBlob` (`zb.blob.fromBlob()`, `fromUint8Array()`, `fromBase64()`, `toDataUrl()`, `isBlob()`) for small embedded payloads; prefer `zb.storage` for user files and media.
 
 ### Authentication (`zb.auth`)
-- Methods: `signUp(email, password)`, `signInWithPassword(email, password)` (alias `signIn`), `sendOtp(email)` -> `verifyOtp(email, code)`, `getUser()`, `updatePassword(current, next)`, `signOut()`.
+- Methods: `signUp(email, password)`, `signInWithPassword(email, password)` (alias `signIn`), `sendOtp(email)` -> `verifyOtp(email, code)`, `forgotPassword(email, { redirectUrl? })` -> `verifyPasswordReset({ email?, code?, token? })` -> `resetPassword({ email?, code?, token?, newPassword, signIn? })`, `getUser()`, `updatePassword(current, next)` (no `current` needed within 10 min after `verifyOtp`), `signOut()`.
+- **Never roll custom Auth on a NoSQL `users` collection**: always register and authenticate end-users through `zb.auth` (or MCP `create_tenant_user`) so accounts live in `auth_users`, appear in the Auth dashboard, and issue real `zb_token_...` sessions honored by RLS (`auth.uid`) and Web Functions (`context.auth`). Keep extra user attributes (role, phone, bio, avatar — never passwords) in a `profiles` collection linked by `user_id`.
+- Need a custom-branded password reset email or SMS/WhatsApp delivery? Orchestrate it in a Web Function using `context.auth.generatePasswordReset(email, { redirectUrl? })` + `context.mail` / `context.http` (alongside `forgotPassword`, `verifyPasswordReset`, `resetPassword`).
 - After sign-in/sign-up/OTP verification, the SDK automatically attaches the tenant user token (`zb_token_...`) to subsequent requests (including `zb.functions.invoke()`).
 - Subscribe to session transitions with `zb.auth.onAuthStateChange((event, session) => ...)` and call the returned unsubscribe function on component unmount.
 
-### Storage (`zb.storage`)
-- `upload(path, file, { folder, filename, mimeType })` — handle quota errors (`413`) gracefully.
-- Use `list(folder?)`, `getUsage()`, `getPublicUrl(idOrPath)`, `getDownloadUrl(idOrPath)`, `download(idOrPath)`, `delete(idOrPath)`, `deleteMany(ids)`.
+### Storage & Server-Side Image Optimization (`zb.storage`)
+- `upload(path, file, { folder, filename, mimeType, optimize? })` — handle quota errors (`413`) gracefully. Pass `optimize: { maxWidth: 1920, quality: 82, format: 'webp' }` (or `optimize: true`) to compress images server-side during upload and save storage quota.
+- **On-demand server-side image transformations** (no client-side resizing needed; cached on disk with `ETag` + `immutable`):
+  - `getImageUrl(idOrPath, { width?, height?, scale?, dpr?, fit?: 'inside' | 'cover' | 'contain' | 'fill', quality?, format?: 'auto' | 'webp' | 'jpeg' | 'png' | 'original', download? })` — ideal for `<img src={...} />` and Flutter `Image.network(...)`. Prefer `format: 'auto'` (negotiates WebP automatically) or `'webp'`, and `fit: 'cover'` for square avatars/thumbnails.
+  - `getImageSrcSet(idOrPath, [320, 640, 960, 1280], { quality: 80, format: 'auto' })` — generates responsive HTML `srcSet` strings in JS/TS.
+  - `downloadImage(idOrPath, options)` — downloads the server-compressed/cropped image (`Blob` in JS/TS, `Uint8List` in Dart/Flutter).
+- Other Storage methods: `list(folder?)`, `getUsage()`, `getPublicUrl(idOrPath)`, `getDownloadUrl(idOrPath)`, `download(idOrPath)`, `delete(idOrPath)`, `deleteMany(ids)`. Consult `zenbase://docs/image-optimization` for full limits and examples.
 
 ### Web Functions (`zb.functions`)
 - Invoke with typed response: `const { data, error, meta } = await zb.functions.invoke<MyResponse>('slug', payload, { headers })`.
-- Never pass secrets in the client payload; read secrets server-side inside the Web Function via `$context->env`.
+- Never pass secrets in the client payload; read secrets server-side inside the Web Function via `context.env` (JS) or `$context->env` (PHP).
+
+### Realtime & Sovereign Push (`zb.realtime` & `zb.push`)
+- Subscribe to live NoSQL mutations with `zb.collection<T>('name').subscribe(cb)`, Presence rooms via `zb.realtime.channel('presence:<room>')`, and Broadcast rooms via `zb.realtime.channel('broadcast:<room>')` (always call `unsubscribe()` on unmount).
+- Register client devices with `zb.push.registerWebPush({ serviceWorkerUrl: '/zenbase-sw.js' })` (Web/PWA) or `zb.push.registerDevice(...)` using `zb_pub_...`, subscribe to topics (`subscribeTopics`), and receive/ack messages with `startListening()`. Send notifications server-side only with the dedicated Push key (`zb_push_key_...`) or `$context->push` inside a Web Function. See the `zenbase-realtime-push` skill and `zenbase://docs/push` for complete workflows.
 
 ## 5. Verification Checklist
 

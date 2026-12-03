@@ -1,4 +1,8 @@
 import Dexie, { type Table } from 'dexie';
+import {
+  notifyLocalDbChange,
+  runWithoutDirtyTracking,
+} from '../services/localMutationTracker';
 import type {
   Account,
   Transaction,
@@ -69,6 +73,35 @@ export class OffMoneyDatabase extends Dexie {
       wishlistCategories: 'id, name, createdAt, updatedAt',
       wishlistItems: 'id, listId, addedDate, dueDate, completed, priority, createdAt, updatedAt',
     });
+
+    this.attachMutationHooks();
+  }
+
+  private attachMutationHooks(): void {
+    const trackedTables: Array<[string, Table<any, string>]> = [
+      ['accounts', this.accounts],
+      ['transactions', this.transactions],
+      ['shoppingLists', this.shoppingLists],
+      ['shoppingItems', this.shoppingItems],
+      ['debts', this.debts],
+      ['settings', this.settings],
+      ['categories', this.categories],
+      ['productPrices', this.productPrices],
+      ['wishlistCategories', this.wishlistCategories],
+      ['wishlistItems', this.wishlistItems],
+    ];
+
+    for (const [tableName, table] of trackedTables) {
+      table.hook('creating', (primKey, obj) => {
+        notifyLocalDbChange(tableName, primKey ?? obj?.id);
+      });
+      table.hook('updating', (_modifications, primKey) => {
+        notifyLocalDbChange(tableName, primKey);
+      });
+      table.hook('deleting', (primKey) => {
+        notifyLocalDbChange(tableName, primKey);
+      });
+    }
   }
 }
 
@@ -112,76 +145,78 @@ export function createDefaultCategories(): Category[] {
 
 export async function ensureDefaultCategories(): Promise<void> {
   try {
-    const count = await db.categories.count();
+    await runWithoutDirtyTracking(async () => {
+      const count = await db.categories.count();
 
-    if (count === 0) {
-      await db.categories.bulkAdd(createDefaultCategories());
-      return;
-    }
+      if (count === 0) {
+        await db.categories.bulkAdd(createDefaultCategories());
+        return;
+      }
 
-    await db.transaction('rw', [db.categories, db.shoppingItems], async () => {
-      const shoppingCategories = await db.categories
-        .where('type')
-        .equals('shopping')
-        .toArray();
-      const fallbackCategory = DEFAULT_SHOPPING_CATEGORIES[0];
-      let defaultCategory = shoppingCategories.find(
-        (category) => category.name === fallbackCategory.name,
-      );
-
-      if (!defaultCategory) {
-        defaultCategory = shoppingCategories.find(
-          (category) => category.isDefault && category.name === 'Autre rayon',
+      await db.transaction('rw', [db.categories, db.shoppingItems], async () => {
+        const shoppingCategories = await db.categories
+          .where('type')
+          .equals('shopping')
+          .toArray();
+        const fallbackCategory = DEFAULT_SHOPPING_CATEGORIES[0];
+        let defaultCategory = shoppingCategories.find(
+          (category) => category.name === fallbackCategory.name,
         );
-        if (defaultCategory) {
-          const legacyItems = await db.shoppingItems
+
+        if (!defaultCategory) {
+          defaultCategory = shoppingCategories.find(
+            (category) => category.isDefault && category.name === 'Autre rayon',
+          );
+          if (defaultCategory) {
+            const legacyItems = await db.shoppingItems
+              .where('category')
+              .equals(defaultCategory.name)
+              .toArray();
+            await db.categories.update(defaultCategory.id, {
+              name: fallbackCategory.name,
+              color: fallbackCategory.color,
+              icon: fallbackCategory.icon,
+              isDefault: true,
+            });
+            await Promise.all(
+              legacyItems.map((item) =>
+                db.shoppingItems.update(item.id, { category: fallbackCategory.name }),
+              ),
+            );
+            defaultCategory = { ...defaultCategory, ...fallbackCategory, isDefault: true };
+          } else {
+            defaultCategory = {
+              id: 'cat_shop_other',
+              name: fallbackCategory.name,
+              type: 'shopping',
+              color: fallbackCategory.color,
+              icon: fallbackCategory.icon,
+              isDefault: true,
+              createdAt: new Date().toISOString(),
+            };
+            await db.categories.add(defaultCategory);
+          }
+        } else if (!defaultCategory.isDefault) {
+          await db.categories.update(defaultCategory.id, { isDefault: true });
+          defaultCategory = { ...defaultCategory, isDefault: true };
+        }
+
+        const obsoleteDefaults = shoppingCategories.filter(
+          (category) => category.isDefault && category.id !== defaultCategory?.id,
+        );
+        for (const category of obsoleteDefaults) {
+          const itemsInCategory = await db.shoppingItems
             .where('category')
-            .equals(defaultCategory.name)
+            .equals(category.name)
             .toArray();
-          await db.categories.update(defaultCategory.id, {
-            name: fallbackCategory.name,
-            color: fallbackCategory.color,
-            icon: fallbackCategory.icon,
-            isDefault: true,
-          });
           await Promise.all(
-            legacyItems.map((item) =>
+            itemsInCategory.map((item) =>
               db.shoppingItems.update(item.id, { category: fallbackCategory.name }),
             ),
           );
-          defaultCategory = { ...defaultCategory, ...fallbackCategory, isDefault: true };
-        } else {
-          defaultCategory = {
-            id: 'cat_shop_other',
-            name: fallbackCategory.name,
-            type: 'shopping',
-            color: fallbackCategory.color,
-            icon: fallbackCategory.icon,
-            isDefault: true,
-            createdAt: new Date().toISOString(),
-          };
-          await db.categories.add(defaultCategory);
+          await db.categories.delete(category.id);
         }
-      } else if (!defaultCategory.isDefault) {
-        await db.categories.update(defaultCategory.id, { isDefault: true });
-        defaultCategory = { ...defaultCategory, isDefault: true };
-      }
-
-      const obsoleteDefaults = shoppingCategories.filter(
-        (category) => category.isDefault && category.id !== defaultCategory?.id,
-      );
-      for (const category of obsoleteDefaults) {
-        const itemsInCategory = await db.shoppingItems
-          .where('category')
-          .equals(category.name)
-          .toArray();
-        await Promise.all(
-          itemsInCategory.map((item) =>
-            db.shoppingItems.update(item.id, { category: fallbackCategory.name }),
-          ),
-        );
-        await db.categories.delete(category.id);
-      }
+      });
     });
   } catch (err) {
     console.error('Error ensuring default categories:', err);
@@ -252,47 +287,49 @@ export async function completeFirstRun(useDemoData: boolean): Promise<void> {
 }
 
 export async function resetDatabaseToBlank(): Promise<void> {
-  await db.transaction(
-    'rw',
-    [
-      db.accounts,
-      db.transactions,
-      db.shoppingLists,
-      db.shoppingItems,
-      db.debts,
-      db.settings,
-      db.categories,
-      db.productPrices,
-      db.wishlistCategories,
-      db.wishlistItems,
-    ],
-    async () => {
-      await Promise.all([
-        db.accounts.clear(),
-        db.transactions.clear(),
-        db.shoppingLists.clear(),
-        db.shoppingItems.clear(),
-        db.debts.clear(),
-        db.settings.clear(),
-        db.categories.clear(),
-        db.productPrices.clear(),
-        db.wishlistCategories.clear(),
-        db.wishlistItems.clear(),
-      ]);
-      await db.categories.bulkAdd(createDefaultCategories());
-      await db.settings.bulkPut([
-        {
-          id: 'default_config',
-          defaultCurrency: 'FRw',
-          userName: 'Utilisateur OffAccount',
-        },
-        {
-          id: APP_INITIALIZED_SETTING_ID,
-          defaultCurrency: 'FRw',
-        },
-      ]);
-    },
-  );
+  await runWithoutDirtyTracking(async () => {
+    await db.transaction(
+      'rw',
+      [
+        db.accounts,
+        db.transactions,
+        db.shoppingLists,
+        db.shoppingItems,
+        db.debts,
+        db.settings,
+        db.categories,
+        db.productPrices,
+        db.wishlistCategories,
+        db.wishlistItems,
+      ],
+      async () => {
+        await Promise.all([
+          db.accounts.clear(),
+          db.transactions.clear(),
+          db.shoppingLists.clear(),
+          db.shoppingItems.clear(),
+          db.debts.clear(),
+          db.settings.clear(),
+          db.categories.clear(),
+          db.productPrices.clear(),
+          db.wishlistCategories.clear(),
+          db.wishlistItems.clear(),
+        ]);
+        await db.categories.bulkAdd(createDefaultCategories());
+        await db.settings.bulkPut([
+          {
+            id: 'default_config',
+            defaultCurrency: 'FRw',
+            userName: 'Utilisateur OffAccount',
+          },
+          {
+            id: APP_INITIALIZED_SETTING_ID,
+            defaultCurrency: 'FRw',
+          },
+        ]);
+      },
+    );
+  });
 }
 
 // Seed initial realistic data for quick exploration

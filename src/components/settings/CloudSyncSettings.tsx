@@ -38,6 +38,8 @@ export const CloudSyncSettings: React.FC = () => {
     cloudMeta,
     isCheckingCloud,
     autoSync,
+    realtimeStatus,
+    hasPendingChanges,
     deviceId,
     isOnline,
     setAutoSync,
@@ -224,6 +226,17 @@ export const CloudSyncSettings: React.FC = () => {
                 {lastSyncMode && (
                   <span>· {MODE_LABELS[lastSyncMode]}</span>
                 )}
+                {realtimeStatus === 'connected' && autoSync && isOnline && (
+                  <span className="inline-flex items-center gap-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                    · <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                    Temps réel actif
+                  </span>
+                )}
+                {hasPendingChanges && (
+                  <span className="font-semibold text-amber-700 dark:text-amber-400">
+                    · Modifications locales en attente d’envoi groupé
+                  </span>
+                )}
               </div>
               {error && (
                 <p className="mt-1 break-words text-[11px] font-medium text-rose-700 dark:text-rose-300">
@@ -248,7 +261,7 @@ export const CloudSyncSettings: React.FC = () => {
               </div>
               <button
                 type="button"
-                onClick={() => void checkCloudStatus()}
+                onClick={() => void checkCloudStatus(true)}
                 disabled={!isOnline || isCheckingCloud || !isConfigured}
                 title="Actualiser l’état cloud"
                 className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
@@ -369,7 +382,7 @@ export const CloudSyncSettings: React.FC = () => {
                 Synchronisation automatique
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Fusionne automatiquement à l’ouverture de session et au retour de la connexion Internet.
+                Écoute temps réel et envoi groupé différé des modifications locales, avec fusion à la reconnexion.
               </p>
             </div>
             <button

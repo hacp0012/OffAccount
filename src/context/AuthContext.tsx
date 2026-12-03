@@ -4,6 +4,7 @@ import type { ZenbaseUser } from '@hacp0012/zenbase-sdk';
 import { db } from '../db/database';
 import { ZENBASE_CONFIG, zb } from '../lib/zenbase';
 import {
+  clearSyncServiceCaches,
   deleteUserCloudAccountAndData,
   fetchCloudProfile,
   isAccountMarkedDeleted,
@@ -15,8 +16,32 @@ import {
   TOKEN_STORAGE_KEY,
   USER_STORAGE_KEY,
 } from '../services/accountIsolation';
+import {
+  runWithoutDirtyTracking,
+  SESSION_VERIFIED_KEY_PREFIX,
+} from '../services/localMutationTracker';
 
 const DEFAULT_LOCAL_NAMES = new Set(['Utilisateur OffAccount', 'Utilisateur OffMoney', '']);
+const SESSION_VERIFY_TTL_MS = 5 * 60_000;
+
+function wasSessionRecentlyVerified(userId: string): boolean {
+  try {
+    const raw = sessionStorage.getItem(`${SESSION_VERIFIED_KEY_PREFIX}${userId}`);
+    if (!raw) return false;
+    const verifiedAt = Number(raw);
+    return Number.isFinite(verifiedAt) && Date.now() - verifiedAt < SESSION_VERIFY_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
+function markSessionVerified(userId: string): void {
+  try {
+    sessionStorage.setItem(`${SESSION_VERIFIED_KEY_PREFIX}${userId}`, String(Date.now()));
+  } catch {
+    // Ignore sessionStorage errors
+  }
+}
 
 function readStoredToken(): string | null {
   try {
@@ -135,7 +160,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setCloudDisplayName(remoteName);
       const localConfig = await db.settings.get('default_config');
       if (!localConfig?.userName || DEFAULT_LOCAL_NAMES.has(localConfig.userName.trim())) {
-        await saveLocalUserName(remoteName);
+        await runWithoutDirtyTracking(() => saveLocalUserName(remoteName));
       }
     }
   }, []);
@@ -148,10 +173,22 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    * Ce n'est qu'après ces contrôles que `user` est exposé au reste de l'application.
    */
   const activateAuthenticatedUser = useCallback(
-    async (incomingUser: ZenbaseUser, token: string): Promise<{ error: string | null }> => {
+    async (
+      incomingUser: ZenbaseUser,
+      token: string,
+      options: { forceDeletedCheck?: boolean; forceBumpSession?: boolean } = {},
+    ): Promise<{ error: string | null }> => {
+      const forceDeletedCheck = options.forceDeletedCheck ?? true;
+      const forceBumpSession = options.forceBumpSession ?? true;
+      const isAccountSwitch = activeUserIdRef.current !== incomingUser.id;
+
       if (zb) {
-        const deleted = await isAccountMarkedDeleted(incomingUser.id);
+        const deleted = await isAccountMarkedDeleted(incomingUser.id, {
+          force: forceDeletedCheck,
+        });
         if (deleted) {
+          zb.realtime.disconnect();
+          clearSyncServiceCaches(incomingUser.id);
           await zb.auth.signOut();
           persistSession(null, null);
           return { error: 'Ce compte a été supprimé définitivement et n’est plus accessible.' };
@@ -162,9 +199,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
       activeUserIdRef.current = incomingUser.id;
       persistSession(token, incomingUser);
-      setCloudDisplayName(null);
-      bumpSessionVersion();
-      setUser(incomingUser);
+      markSessionVerified(incomingUser.id);
+
+      if (isAccountSwitch) {
+        setCloudDisplayName(null);
+      }
+      // Ne pas incrémenter `sessionVersion` lors d'un simple rafraîchissement du même utilisateur
+      // afin d'éviter un double cycle de synchronisation au démarrage.
+      if (forceBumpSession || isAccountSwitch) {
+        bumpSessionVersion();
+      }
+      setUser((prev) =>
+        prev &&
+        prev.id === incomingUser.id &&
+        prev.email === incomingUser.email &&
+        prev.auth_method === incomingUser.auth_method &&
+        prev.updated_at === incomingUser.updated_at
+          ? prev
+          : incomingUser,
+      );
 
       return { error: null };
     },
@@ -177,12 +230,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (data?.user) {
       if (await isAccountMarkedDeleted(data.user.id)) {
         bumpSessionVersion();
+        zb.realtime.disconnect();
+        clearSyncServiceCaches(data.user.id);
         await zb.auth.signOut();
         await purgeAllLocalAccountData();
         setUser(null);
         setCloudDisplayName(null);
         return;
       }
+      markSessionVerified(data.user.id);
       setUser(data.user);
       persistSession(zb.auth.getToken(), data.user);
       await syncProfileFromCloud(data.user);
@@ -191,6 +247,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
     if (error && isAuthInvalidError(error)) {
       bumpSessionVersion();
+      zb.realtime.disconnect();
+      clearSyncServiceCaches();
       zb.auth.clearSession();
       setUser(null);
       setCloudDisplayName(null);
@@ -213,12 +271,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (storedToken) {
         zb.auth.setToken(storedToken);
 
-        if (typeof navigator === 'undefined' || navigator.onLine) {
+        const isOnlineNow = typeof navigator === 'undefined' || navigator.onLine;
+
+        // Si la session a déjà été vérifiée récemment dans cet onglet, éviter un aller-retour
+        // `GET /auth/user` + `deleted_accounts` redondant au simple rechargement de page.
+        if (storedUser && wasSessionRecentlyVerified(storedUser.id)) {
+          await ensureLocalStoreIsolatedForUser(storedUser.id);
+          if (!active) return;
+          activeUserIdRef.current = storedUser.id;
+          setUser((prev) => (prev?.id === storedUser.id ? prev : storedUser));
+          if (isOnlineNow) {
+            void syncProfileFromCloud(storedUser);
+          }
+        } else if (isOnlineNow) {
           const { data, error } = await zb.auth.getUser();
           if (!active) return;
 
           if (data?.user) {
-            const activation = await activateAuthenticatedUser(data.user, storedToken);
+            const activation = await activateAuthenticatedUser(data.user, storedToken, {
+              forceDeletedCheck: false,
+              forceBumpSession: false,
+            });
             if (!active) return;
             if (activation.error) {
               setUser(null);
@@ -227,6 +300,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
               void syncProfileFromCloud(data.user);
             }
           } else if (error && isAuthInvalidError(error)) {
+            zb.realtime.disconnect();
+            clearSyncServiceCaches();
             zb.auth.clearSession();
             setUser(null);
             setCloudDisplayName(null);
@@ -412,13 +487,15 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 
   const signOut = useCallback(async (): Promise<{ error: string | null }> => {
-    // 1. Invalider immédiatement toute synchronisation en cours
+    // 1. Invalider immédiatement toute synchronisation et couper le canal Realtime
     bumpSessionVersion();
     activeUserIdRef.current = null;
+    clearSyncServiceCaches();
 
     // 2. Révoquer le token côté serveur si en ligne
     let remoteError: string | null = null;
     if (zb) {
+      zb.realtime.disconnect();
       if (typeof navigator === 'undefined' || navigator.onLine) {
         const { error } = await zb.auth.signOut();
         if (error) {
@@ -447,8 +524,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return { error: 'Une connexion Internet est requise pour supprimer définitivement votre compte.' };
     }
 
-    // Invalider toute synchro concurrente avant la suppression
+    // Invalider toute synchro concurrente et couper le canal Realtime avant la suppression
     bumpSessionVersion();
+    zb.realtime.disconnect();
 
     const { error, hardDeleted } = await deleteUserCloudAccountAndData(user);
     if (error) {
@@ -456,6 +534,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     activeUserIdRef.current = null;
+    clearSyncServiceCaches(user.id);
 
     if (hardDeleted) {
       zb.auth.clearSession();
