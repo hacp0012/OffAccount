@@ -263,7 +263,7 @@ export const CloudSyncSettings: React.FC = () => {
               <button
                 type="button"
                 onClick={() => void checkCloudStatus(true)}
-                disabled={!isOnline || isCheckingCloud || !isConfigured}
+                disabled={!isOnline || isCheckingCloud || !isConfigured || isSyncing}
                 title="Actualiser l’état cloud"
                 className="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
               >

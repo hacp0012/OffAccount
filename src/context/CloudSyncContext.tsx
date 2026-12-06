@@ -173,7 +173,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const checkCloudStatus = useCallback(
     async (force = false) => {
-      if (!user || !isConfigured || !isOnline) return;
+      if (!user || !isConfigured || !isOnline || syncingRef.current) return;
       const expectedSession = sessionVersionRef.current;
       setIsCheckingCloud(true);
       try {
@@ -182,6 +182,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         if (fetchError) {
           setError(fetchError);
         } else {
+          setError(null);
           setCloudMeta(meta);
           if (meta?.syncedAt && !readLastSyncedAt(user.id)) {
             setLastSyncedAt(meta.syncedAt);
@@ -457,6 +458,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLastSyncedAt(nowIso);
         setLastSyncMode('bidirectional');
         writeLastSyncedAt(user.id, nowIso);
+        setError(null);
         setStatus('success');
         setStatusMessage(
           appliedCount === 1

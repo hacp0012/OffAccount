@@ -74,7 +74,10 @@ const PROFILE_CACHE_TTL_MS = 15 * 60_000;
 const DELETED_CHECK_TTL_MS = 10 * 60_000;
 const DELTA_CLOCK_SKEW_MARGIN_MS = 60_000;
 const PAGE_SIZE = 500;
-const MAX_CONCURRENT_REQUESTS = 5;
+const MAX_CONCURRENT_READS = 3;
+const MAX_CONCURRENT_WRITES = 2;
+const TRANSIENT_RETRY_ATTEMPTS = 3;
+const TRANSIENT_RETRY_BASE_DELAY_MS = 350;
 
 export interface LegacySnapshotDoc {
   user_id: string;
@@ -224,8 +227,50 @@ function isNotFoundError(error: string | null | undefined): boolean {
   );
 }
 
+function isTransientServerError(error: string | null | undefined): boolean {
+  if (!error) return false;
+  const lowered = error.toLowerCase();
+  return (
+    lowered.includes('server error') ||
+    lowered.includes('internal server') ||
+    lowered.includes('erreur http 5') ||
+    lowered.includes('erreur http 429') ||
+    /\b(429|500|502|503|504)\b/.test(lowered) ||
+    lowered.includes('too many requests') ||
+    lowered.includes('database is locked') ||
+    lowered.includes('sqlite_busy') ||
+    lowered.includes('timeout') ||
+    lowered.includes('timed out') ||
+    lowered.includes('aborted') ||
+    lowered.includes('failed to fetch') ||
+    lowered.includes('networkerror') ||
+    lowered.includes('erreur réseau')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function withTransientRetry<T extends { error: string | null }>(
+  operation: () => Promise<T>,
+  maxAttempts = TRANSIENT_RETRY_ATTEMPTS,
+): Promise<T> {
+  let result = await operation();
+  for (let attempt = 1; attempt < maxAttempts; attempt += 1) {
+    if (!result.error || !isTransientServerError(result.error)) {
+      return result;
+    }
+    const jitterMs = Math.floor(Math.random() * 150);
+    const delayMs = TRANSIENT_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1) + jitterMs;
+    await sleep(delayMs);
+    result = await operation();
+  }
+  return result;
+}
+
 async function runWithConcurrency<T, R>(
-  items: T[],
+  items: readonly T[],
   limit: number,
   worker: (item: T) => Promise<R>,
 ): Promise<R[]> {
@@ -385,19 +430,21 @@ async function fetchAllRecordsForUser<T>(
   let offset = 0;
 
   while (true) {
-    let query = zb
-      .collection<T>(collectionName)
-      .where('user_id', '==', userId);
+    const { data, error } = await withTransientRetry(() => {
+      let query = zb
+        .collection<T>(collectionName)
+        .where('user_id', '==', userId);
 
-    if (sinceFilter) {
-      query = query.where(sinceFilter.field, '>=', sinceFilter.sinceIso);
-    }
+      if (sinceFilter) {
+        query = query.where(sinceFilter.field, '>=', sinceFilter.sinceIso);
+      }
 
-    const { data, error } = await query
-      .orderBy('updated_at', 'asc')
-      .limit(PAGE_SIZE)
-      .offset(offset)
-      .get();
+      return query
+        .orderBy('updated_at', 'asc')
+        .limit(PAGE_SIZE)
+        .offset(offset)
+        .get();
+    });
 
     if (error) {
       return { records: [], error };
@@ -436,14 +483,18 @@ export async function fetchCloudTableCounts(
   }
 
   const zb = requireZenbase();
-  const countResults = await Promise.all(
-    SYNC_TABLES.map(async ({ tableName, collectionName }) => {
-      const res = await zb
-        .collection(collectionName)
-        .where('user_id', '==', userId)
-        .count();
+  const countResults = await runWithConcurrency(
+    SYNC_TABLES,
+    MAX_CONCURRENT_READS,
+    async ({ tableName, collectionName }) => {
+      const res = await withTransientRetry(() =>
+        zb
+          .collection(collectionName)
+          .where('user_id', '==', userId)
+          .count(),
+      );
       return { tableName, count: res.data ?? 0, error: res.error };
-    }),
+    },
   );
 
   const firstError = countResults.find((r) => r.error)?.error ?? null;
@@ -521,7 +572,9 @@ async function upsertSingleRecordToCloud(
     },
   };
 
-  const { error } = await zb.collection<CloudEntityDoc>(collectionName).upsert(cloudDocId, doc, true);
+  const { error } = await withTransientRetry(() =>
+    zb.collection<CloudEntityDoc>(collectionName).upsert(cloudDocId, doc, true),
+  );
   if (error) {
     return { error };
   }
@@ -540,7 +593,7 @@ async function deleteSingleRecordFromCloud(
   const cloudDocId = makeCloudDocId(userId, tableName, localId);
 
   // 1. Hard-delete réel dans la collection métier serveur
-  const deleteRes = await zb.collection(collectionName).delete(cloudDocId);
+  const deleteRes = await withTransientRetry(() => zb.collection(collectionName).delete(cloudDocId));
   if (deleteRes.error && !isNotFoundError(deleteRes.error)) {
     return { error: deleteRes.error };
   }
@@ -556,9 +609,11 @@ async function deleteSingleRecordFromCloud(
     device_id: deviceId,
   };
 
-  const tombstoneRes = await zb
-    .collection<CloudDeletionDoc>(SYNC_DELETIONS_COLLECTION)
-    .upsert(delCloudId, deletionDoc, true);
+  const tombstoneRes = await withTransientRetry(() =>
+    zb
+      .collection<CloudDeletionDoc>(SYNC_DELETIONS_COLLECTION)
+      .upsert(delCloudId, deletionDoc, true),
+  );
 
   if (tombstoneRes.error) {
     return { error: tombstoneRes.error };
@@ -620,7 +675,7 @@ export async function flushOutboxToCloud(
   let failed = 0;
   let firstError: string | null = null;
 
-  await runWithConcurrency(pendingItems, MAX_CONCURRENT_REQUESTS, async (item) => {
+  await runWithConcurrency(pendingItems, MAX_CONCURRENT_WRITES, async (item) => {
     if (!isSyncableLocalId(item.tableName, item.localId)) {
       await db.syncOutbox.delete(item.key);
       return;
@@ -715,11 +770,13 @@ async function fetchLegacySnapshot(
   userId: string,
 ): Promise<{ snapshot: ZenbaseDocument<LegacySnapshotDoc> | null; error: string | null }> {
   const zb = requireZenbase();
-  const { data, error } = await zb
-    .collection<LegacySnapshotDoc>(LEGACY_SYNC_SNAPSHOTS_COLLECTION)
-    .where('user_id', '==', userId)
-    .orderBy('updated_at', 'desc')
-    .first();
+  const { data, error } = await withTransientRetry(() =>
+    zb
+      .collection<LegacySnapshotDoc>(LEGACY_SYNC_SNAPSHOTS_COLLECTION)
+      .where('user_id', '==', userId)
+      .orderBy('updated_at', 'desc')
+      .first(),
+  );
 
   if (error) {
     if (isNotFoundError(error)) {
@@ -890,24 +947,65 @@ async function pullDeltaFromCloudInternal(
   const localHasData = await hasLocalBusinessData();
   const pendingOutboxCount = await db.syncOutbox.count();
 
-  // 1. Télécharger les changements des 10 collections + `oa_sync_deletions` en parallèle
-  const [tableFetches, deletionsFetch] = await Promise.all([
-    Promise.all(
-      SYNC_TABLES.map(async ({ tableName, collectionName }) => {
-        const res = await fetchAllRecordsForUser<CloudEntityDoc>(
-          collectionName,
-          user.id,
-          sinceIso ? { field: 'synced_at', sinceIso } : undefined,
-        );
-        return { tableName, records: res.records, error: res.error };
-      }),
-    ),
-    fetchAllRecordsForUser<CloudDeletionDoc>(
-      SYNC_DELETIONS_COLLECTION,
+  // 1. Télécharger les changements des 10 collections + `oa_sync_deletions` avec concurrence bornée
+  //    (évite de saturer l'instance Zenbase / SQLite avec 11 requêtes simultanées -> HTTP 500 "Server Error")
+  type PullTarget =
+    | { kind: 'table'; tableName: SyncTableName; collectionName: string }
+    | { kind: 'deletions'; collectionName: typeof SYNC_DELETIONS_COLLECTION };
+
+  const pullTargets: PullTarget[] = [
+    ...SYNC_TABLES.map(({ tableName, collectionName }) => ({
+      kind: 'table' as const,
+      tableName,
+      collectionName,
+    })),
+    { kind: 'deletions', collectionName: SYNC_DELETIONS_COLLECTION },
+  ];
+
+  const pullResults = await runWithConcurrency(pullTargets, MAX_CONCURRENT_READS, async (target) => {
+    if (target.kind === 'deletions') {
+      const res = await fetchAllRecordsForUser<CloudDeletionDoc>(
+        target.collectionName,
+        user.id,
+        sinceIso ? { field: 'deleted_at', sinceIso } : undefined,
+      );
+      return { kind: 'deletions' as const, records: res.records, error: res.error };
+    }
+
+    const res = await fetchAllRecordsForUser<CloudEntityDoc>(
+      target.collectionName,
       user.id,
-      sinceIso ? { field: 'deleted_at', sinceIso } : undefined,
-    ),
-  ]);
+      sinceIso ? { field: 'synced_at', sinceIso } : undefined,
+    );
+    return {
+      kind: 'table' as const,
+      tableName: target.tableName,
+      records: res.records,
+      error: res.error,
+    };
+  });
+
+  const tableFetches: Array<{
+    tableName: SyncTableName;
+    records: ZenbaseDocument<CloudEntityDoc>[];
+    error: string | null;
+  }> = [];
+  let deletionsFetch: { records: ZenbaseDocument<CloudDeletionDoc>[]; error: string | null } = {
+    records: [],
+    error: null,
+  };
+
+  for (const res of pullResults) {
+    if (res.kind === 'deletions') {
+      deletionsFetch = { records: res.records, error: res.error };
+    } else {
+      tableFetches.push({
+        tableName: res.tableName,
+        records: res.records,
+        error: res.error,
+      });
+    }
+  }
 
   const firstTableError = tableFetches.find((f) => f.error)?.error ?? deletionsFetch.error;
   if (firstTableError) {
@@ -1369,7 +1467,7 @@ export async function pushLocalToCloud(
     const localIds = new Set(localRows.map((row) => row.id));
 
     // Upsert de tous les enregistrements locaux
-    const upsertErrors = await runWithConcurrency(localRows, MAX_CONCURRENT_REQUESTS, async (row) => {
+    const upsertErrors = await runWithConcurrency(localRows, MAX_CONCURRENT_WRITES, async (row) => {
       const res = await upsertSingleRecordToCloud(user.id, deviceId, tableName, row);
       if (!res.error) pushedCount += 1;
       return res.error;
@@ -1381,7 +1479,7 @@ export async function pushLocalToCloud(
 
     // Hard-delete des enregistrements distants absents localement
     const remoteOrphans = remoteRes.records.filter((doc) => !localIds.has(doc.local_id));
-    const deleteErrors = await runWithConcurrency(remoteOrphans, MAX_CONCURRENT_REQUESTS, async (doc) => {
+    const deleteErrors = await runWithConcurrency(remoteOrphans, MAX_CONCURRENT_WRITES, async (doc) => {
       const localId = doc.local_id;
       if (localId) {
         const res = await deleteSingleRecordFromCloud(user.id, deviceId, tableName, localId, nowIso);
@@ -1389,7 +1487,7 @@ export async function pushLocalToCloud(
         return res.error;
       }
       const zb = requireZenbase();
-      const res = await zb.collection(collectionName).delete(doc.id);
+      const res = await withTransientRetry(() => zb.collection(collectionName).delete(doc.id));
       if (!res.error || isNotFoundError(res.error)) {
         deletedCount += 1;
         return null;
@@ -1431,11 +1529,13 @@ export async function pushLocalToCloud(
 export async function restoreLocalFromCloud(
   user: ZenbaseUser,
 ): Promise<{ meta: CloudSyncMeta | null; error: string | null }> {
-  const fetches = await Promise.all(
-    SYNC_TABLES.map(async ({ tableName, collectionName }) => {
+  const fetches = await runWithConcurrency(
+    SYNC_TABLES,
+    MAX_CONCURRENT_READS,
+    async ({ tableName, collectionName }) => {
       const res = await fetchAllRecordsForUser<CloudEntityDoc>(collectionName, user.id);
       return { tableName, records: res.records, error: res.error };
-    }),
+    },
   );
 
   const firstError = fetches.find((f) => f.error)?.error ?? null;
@@ -1739,10 +1839,12 @@ export async function fetchCloudProfile(
 
   const promise = (async () => {
     const zb = requireZenbase();
-    const { data, error } = await zb
-      .collection<UserProfileDoc>(PROFILES_COLLECTION)
-      .where('user_id', '==', userId)
-      .first();
+    const { data, error } = await withTransientRetry(() =>
+      zb
+        .collection<UserProfileDoc>(PROFILES_COLLECTION)
+        .where('user_id', '==', userId)
+        .first(),
+    );
 
     if (error) return { profile: null, error };
     writeCachedProfile(userId, data);
@@ -1780,9 +1882,11 @@ export async function upsertCloudProfile(
   };
 
   if (existingProfile?.id) {
-    const { data, error } = await zb
-      .collection<UserProfileDoc>(PROFILES_COLLECTION)
-      .upsert(existingProfile.id, payload, false);
+    const { data, error } = await withTransientRetry(() =>
+      zb
+        .collection<UserProfileDoc>(PROFILES_COLLECTION)
+        .upsert(existingProfile.id, payload, false),
+    );
     if (!error && data) {
       writeCachedProfile(user.id, data);
     }
@@ -1842,10 +1946,12 @@ export async function isAccountMarkedDeleted(
 
   const promise = (async () => {
     const zb = requireZenbase();
-    const { data, error } = await zb
-      .collection<DeletedAccountDoc>(DELETED_ACCOUNTS_COLLECTION)
-      .where('user_id', '==', userId)
-      .first();
+    const { data, error } = await withTransientRetry(() =>
+      zb
+        .collection<DeletedAccountDoc>(DELETED_ACCOUNTS_COLLECTION)
+        .where('user_id', '==', userId)
+        .first(),
+    );
 
     if (error) return false;
     const deleted = Boolean(data);
@@ -1883,8 +1989,8 @@ export async function deleteUserCloudAccountAndData(
       return { error: `Impossible de lire ${colName} : ${res.error}`, hardDeleted: false };
     }
 
-    const deleteErrors = await runWithConcurrency(res.records, MAX_CONCURRENT_REQUESTS, async (doc) => {
-      const del = await zb.collection(colName).delete(doc.id);
+    const deleteErrors = await runWithConcurrency(res.records, MAX_CONCURRENT_WRITES, async (doc) => {
+      const del = await withTransientRetry(() => zb.collection(colName).delete(doc.id));
       if (del.error && !isNotFoundError(del.error)) {
         return del.error;
       }
