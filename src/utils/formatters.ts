@@ -1,5 +1,6 @@
 import type { Currency } from '../types';
 import { createDefaultCategories, db } from '../db/database';
+import { runWithoutDirtyTracking, SYSTEM_SETTING_IDS } from '../services/localMutationTracker';
 import { getCurrencyInfo } from './currencies';
 import type {
   Account,
@@ -357,7 +358,8 @@ export async function importDatabaseFromJSON(jsonString: string): Promise<{ succ
       }
     });
 
-    const importedSettings = settings.filter((setting) => setting.id !== 'app_initialized');
+    const existingOwnerSetting = await db.settings.get('cloud_sync_owner');
+    const importedSettings = settings.filter((setting) => !SYSTEM_SETTING_IDS.has(setting.id));
     const defaultConfig = importedSettings.find((setting) => setting.id === 'default_config');
     if (!defaultConfig) {
       importedSettings.push({
@@ -370,52 +372,74 @@ export async function importDatabaseFromJSON(jsonString: string): Promise<{ succ
       id: 'app_initialized',
       defaultCurrency: defaultConfig?.defaultCurrency || 'FRw',
     });
+    if (existingOwnerSetting) {
+      importedSettings.push(existingOwnerSetting);
+    }
 
-    // Run atomic transaction across all stores
-    await db.transaction('rw', [db.accounts, db.transactions, db.shoppingLists, db.shoppingItems, db.debts, db.settings, db.categories, db.productPrices, db.wishlistCategories, db.wishlistItems], async () => {
-      await Promise.all([
-        db.accounts.clear(),
-        db.transactions.clear(),
-        db.shoppingLists.clear(),
-        db.shoppingItems.clear(),
-        db.debts.clear(),
-        db.settings.clear(),
-        db.categories.clear(),
-        db.productPrices.clear(),
-        db.wishlistCategories.clear(),
-        db.wishlistItems.clear(),
-      ]);
+    // Run atomic transaction across all stores without flooding syncOutbox
+    await runWithoutDirtyTracking(async () => {
+      await db.transaction(
+        'rw',
+        [
+          db.accounts,
+          db.transactions,
+          db.shoppingLists,
+          db.shoppingItems,
+          db.debts,
+          db.settings,
+          db.categories,
+          db.productPrices,
+          db.wishlistCategories,
+          db.wishlistItems,
+          db.syncOutbox,
+        ],
+        async () => {
+          await Promise.all([
+            db.accounts.clear(),
+            db.transactions.clear(),
+            db.shoppingLists.clear(),
+            db.shoppingItems.clear(),
+            db.debts.clear(),
+            db.settings.clear(),
+            db.categories.clear(),
+            db.productPrices.clear(),
+            db.wishlistCategories.clear(),
+            db.wishlistItems.clear(),
+            db.syncOutbox.clear(),
+          ]);
 
-      if (accounts.length > 0) {
-        await db.accounts.bulkAdd(accounts);
-      }
-      if (transactions.length > 0) {
-        await db.transactions.bulkAdd(transactions);
-      }
-      if (shoppingLists.length > 0) {
-        await db.shoppingLists.bulkAdd(shoppingLists);
-      }
-      if (shoppingItems.length > 0) {
-        await db.shoppingItems.bulkAdd(shoppingItems);
-      }
-      if (debts.length > 0) {
-        await db.debts.bulkAdd(debts);
-      }
-      if (importedSettings.length > 0) {
-        await db.settings.bulkAdd(importedSettings);
-      }
-      if (importedCategories.length > 0) {
-        await db.categories.bulkAdd(importedCategories);
-      }
-      if (productPrices.length > 0) {
-        await db.productPrices.bulkAdd(productPrices);
-      }
-      if (wishlistCategories.length > 0) {
-        await db.wishlistCategories.bulkAdd(wishlistCategories);
-      }
-      if (wishlistItems.length > 0) {
-        await db.wishlistItems.bulkAdd(wishlistItems);
-      }
+          if (accounts.length > 0) {
+            await db.accounts.bulkAdd(accounts);
+          }
+          if (transactions.length > 0) {
+            await db.transactions.bulkAdd(transactions);
+          }
+          if (shoppingLists.length > 0) {
+            await db.shoppingLists.bulkAdd(shoppingLists);
+          }
+          if (shoppingItems.length > 0) {
+            await db.shoppingItems.bulkAdd(shoppingItems);
+          }
+          if (debts.length > 0) {
+            await db.debts.bulkAdd(debts);
+          }
+          if (importedSettings.length > 0) {
+            await db.settings.bulkAdd(importedSettings);
+          }
+          if (importedCategories.length > 0) {
+            await db.categories.bulkAdd(importedCategories);
+          }
+          if (productPrices.length > 0) {
+            await db.productPrices.bulkAdd(productPrices);
+          }
+          if (wishlistCategories.length > 0) {
+            await db.wishlistCategories.bulkAdd(wishlistCategories);
+          }
+          if (wishlistItems.length > 0) {
+            await db.wishlistItems.bulkAdd(wishlistItems);
+          }
+        },
+      );
     });
 
     return {

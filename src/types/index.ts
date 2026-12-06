@@ -31,6 +31,7 @@ export interface Transaction {
   shoppingListId?: string; // Linked shopping list if created from shopping checkout
   debtId?: string; // Linked debt if created from debt payment
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface ShoppingList {
@@ -44,6 +45,7 @@ export interface ShoppingList {
   paidAmount?: number;
   reimbursementDebtId?: string;
   createdAt: string;
+  updatedAt?: string;
   completedAt?: string;
 }
 
@@ -59,6 +61,7 @@ export interface ShoppingItem {
   isPriority?: boolean;
   notes?: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
 export interface WishlistCategory {
@@ -134,6 +137,7 @@ export interface AppSettings {
   shoppingUnits?: string[];
   pinnedApplications?: string[];
   ownerUserId?: string;
+  updatedAt?: string;
 }
 
 export interface Category {
@@ -144,4 +148,5 @@ export interface Category {
   icon?: string;
   isDefault?: boolean;
   createdAt: string;
+  updatedAt?: string;
 }

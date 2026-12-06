@@ -40,6 +40,7 @@ export const CloudSyncSettings: React.FC = () => {
     autoSync,
     realtimeStatus,
     hasPendingChanges,
+    pendingOutboxCount,
     deviceId,
     isOnline,
     setAutoSync,
@@ -125,7 +126,7 @@ export const CloudSyncSettings: React.FC = () => {
               Synchronisation Cloud (Zenbase)
             </h2>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 sm:text-xs">
-              Sauvegardez et fusionnez vos données entre tous vos appareils via Zenbase.
+              Synchronisez chaque table et chaque élément (ajouts, modifications et suppressions) entre tous vos appareils.
             </p>
           </div>
         </div>
@@ -234,7 +235,7 @@ export const CloudSyncSettings: React.FC = () => {
                 )}
                 {hasPendingChanges && (
                   <span className="font-semibold text-amber-700 dark:text-amber-400">
-                    · Modifications locales en attente d’envoi groupé
+                    · {pendingOutboxCount} modification{pendingOutboxCount > 1 ? 's' : ''} en attente d’envoi
                   </span>
                 )}
               </div>
@@ -251,12 +252,12 @@ export const CloudSyncSettings: React.FC = () => {
             <div className="flex items-center justify-between gap-2">
               <div>
                 <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  État de la sauvegarde cloud
+                  État des tables cloud Zenbase
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   {cloudMeta
-                    ? `Dernier enregistrement cloud : ${formatDateTime(cloudMeta.syncedAt)}`
-                    : 'Aucune sauvegarde détectée dans le cloud pour ce compte.'}
+                    ? `Dernière synchronisation : ${formatDateTime(cloudMeta.syncedAt)}`
+                    : 'Aucune donnée détectée dans vos tables cloud pour ce compte.'}
                 </p>
               </div>
               <button
@@ -382,7 +383,7 @@ export const CloudSyncSettings: React.FC = () => {
                 Synchronisation automatique
               </p>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Écoute temps réel et envoi groupé différé des modifications locales, avec fusion à la reconnexion.
+                Synchronisation temps réel par table (ajouts, éditions, suppressions) et envoi automatique des modifications hors-ligne.
               </p>
             </div>
             <button
@@ -419,8 +420,8 @@ export const CloudSyncSettings: React.FC = () => {
           setShowPushConfirm(false);
           await pushToCloud();
         }}
-        title="Remplacer la sauvegarde cloud ?"
-        message="Les données actuellement enregistrées dans le cloud Zenbase seront remplacées par la base locale de cet appareil."
+        title="Aligner les tables cloud sur cet appareil ?"
+        message="Les tables cloud Zenbase seront alignées sur les données locales de cet appareil (les éléments absents localement seront supprimés du serveur)."
         confirmLabel="Envoyer vers le cloud"
         isDestructive={false}
       />
@@ -433,7 +434,7 @@ export const CloudSyncSettings: React.FC = () => {
           await pullFromCloud();
         }}
         title="Restaurer depuis le cloud ?"
-        message="Les données locales actuelles de cet appareil seront remplacées par votre dernière sauvegarde cloud Zenbase."
+        message="Les données locales actuelles de cet appareil seront remplacées par le contenu actuel de vos tables cloud Zenbase."
         confirmLabel="Restaurer le cloud"
         isDestructive={true}
       />

@@ -1,8 +1,17 @@
-import Dexie, { type Table } from 'dexie';
+import Dexie, { type Table, type Transaction as DexieTransaction } from 'dexie';
 import {
-  notifyLocalDbChange,
+  emitLocalOutboxCommitted,
   runWithoutDirtyTracking,
+  shouldIgnoreLocalMutation,
+  type LocalMutationEvent,
 } from '../services/localMutationTracker';
+import {
+  coalesceOutboxEntry,
+  makeOutboxKey,
+  type SyncMetaRecord,
+  type SyncOutboxItem,
+  type SyncTableName,
+} from '../services/syncTypes';
 import type {
   Account,
   Transaction,
@@ -52,6 +61,10 @@ export class OffMoneyDatabase extends Dexie {
   productPrices!: Table<ProductPrice, string>;
   wishlistCategories!: Table<WishlistCategory, string>;
   wishlistItems!: Table<WishlistItem, string>;
+  syncOutbox!: Table<SyncOutboxItem, string>;
+  syncMeta!: Table<SyncMetaRecord, string>;
+
+  private outboxWriteChain: Promise<void> = Promise.resolve();
 
   constructor() {
     super('OffMoneyDB');
@@ -73,12 +86,82 @@ export class OffMoneyDatabase extends Dexie {
       wishlistCategories: 'id, name, createdAt, updatedAt',
       wishlistItems: 'id, listId, addedDate, dueDate, completed, priority, createdAt, updatedAt',
     });
+    this.version(5).stores({
+      syncOutbox: 'key, tableName, op, updatedAt',
+      syncMeta: 'id',
+    });
 
     this.attachMutationHooks();
   }
 
+  public getSyncTable(tableName: SyncTableName): Table<any, string> {
+    switch (tableName) {
+      case 'accounts':
+        return this.accounts;
+      case 'transactions':
+        return this.transactions;
+      case 'shoppingLists':
+        return this.shoppingLists;
+      case 'shoppingItems':
+        return this.shoppingItems;
+      case 'debts':
+        return this.debts;
+      case 'settings':
+        return this.settings;
+      case 'categories':
+        return this.categories;
+      case 'productPrices':
+        return this.productPrices;
+      case 'wishlistCategories':
+        return this.wishlistCategories;
+      case 'wishlistItems':
+        return this.wishlistItems;
+    }
+  }
+
+  /**
+   * Attend la fin des écritures en cours dans `syncOutbox` avant un flush cloud.
+   */
+  public async waitForPendingOutboxWrites(): Promise<void> {
+    await this.outboxWriteChain;
+  }
+
+  private persistOutboxEvents(events: LocalMutationEvent[]): void {
+    if (events.length === 0) return;
+
+    this.outboxWriteChain = this.outboxWriteChain
+      .then(async () => {
+        const deduped = new Map<string, LocalMutationEvent>();
+        for (const ev of events) {
+          deduped.set(makeOutboxKey(ev.tableName, ev.localId), ev);
+        }
+        const entries = Array.from(deduped.values());
+        if (entries.length === 0) return;
+
+        await this.transaction('rw', this.syncOutbox, async () => {
+          const keys = entries.map((ev) => makeOutboxKey(ev.tableName, ev.localId));
+          const existingList = await this.syncOutbox.bulkGet(keys);
+          const toPut: SyncOutboxItem[] = entries.map((ev, index) =>
+            coalesceOutboxEntry(
+              existingList[index],
+              ev.tableName,
+              ev.localId,
+              ev.op,
+              ev.updatedAt,
+            ),
+          );
+          await this.syncOutbox.bulkPut(toPut);
+        });
+
+        emitLocalOutboxCommitted(entries);
+      })
+      .catch((err) => {
+        console.error('[OffMoneyDatabase] Échec d’écriture dans syncOutbox :', err);
+      });
+  }
+
   private attachMutationHooks(): void {
-    const trackedTables: Array<[string, Table<any, string>]> = [
+    const trackedTables: Array<[SyncTableName, Table<any, string>]> = [
       ['accounts', this.accounts],
       ['transactions', this.transactions],
       ['shoppingLists', this.shoppingLists],
@@ -91,15 +174,89 @@ export class OffMoneyDatabase extends Dexie {
       ['wishlistItems', this.wishlistItems],
     ];
 
+    const txBuffers = new WeakMap<DexieTransaction, LocalMutationEvent[]>();
+
+    const queueForTransaction = (trans: DexieTransaction | undefined, event: LocalMutationEvent) => {
+      if (!trans) {
+        this.persistOutboxEvents([event]);
+        return;
+      }
+
+      let buffer = txBuffers.get(trans);
+      if (!buffer) {
+        buffer = [];
+        txBuffers.set(trans, buffer);
+        trans.on('complete', () => {
+          const committed = txBuffers.get(trans);
+          txBuffers.delete(trans);
+          if (committed && committed.length > 0) {
+            this.persistOutboxEvents(committed);
+          }
+        });
+        trans.on('abort', () => {
+          txBuffers.delete(trans);
+        });
+      }
+      buffer.push(event);
+    };
+
     for (const [tableName, table] of trackedTables) {
-      table.hook('creating', (primKey, obj) => {
-        notifyLocalDbChange(tableName, primKey ?? obj?.id);
+      table.hook('creating', (primKey, obj, trans) => {
+        const localId = typeof primKey === 'string' && primKey.length > 0
+          ? primKey
+          : typeof obj?.id === 'string'
+            ? obj.id
+            : '';
+        if (!localId || shouldIgnoreLocalMutation(tableName, localId)) {
+          return;
+        }
+        const now = new Date().toISOString();
+        if (obj && typeof obj === 'object' && !obj.updatedAt) {
+          obj.updatedAt = now;
+        }
+        const updatedAt = typeof obj?.updatedAt === 'string' ? obj.updatedAt : now;
+        queueForTransaction(trans, {
+          tableName,
+          localId,
+          op: 'upsert',
+          updatedAt,
+        });
       });
-      table.hook('updating', (_modifications, primKey) => {
-        notifyLocalDbChange(tableName, primKey);
+
+      table.hook('updating', (modifications, primKey, _obj, trans) => {
+        const localId = typeof primKey === 'string' ? primKey : String(primKey ?? '');
+        if (!localId || shouldIgnoreLocalMutation(tableName, localId)) {
+          return;
+        }
+        const now = new Date().toISOString();
+        const mods = modifications as Record<string, unknown>;
+        const hasUpdatedAt =
+          typeof mods?.updatedAt === 'string' && mods.updatedAt.trim().length > 0;
+        const updatedAt = hasUpdatedAt ? (mods.updatedAt as string) : now;
+
+        queueForTransaction(trans, {
+          tableName,
+          localId,
+          op: 'upsert',
+          updatedAt,
+        });
+
+        if (!hasUpdatedAt) {
+          return { updatedAt: now };
+        }
       });
-      table.hook('deleting', (primKey) => {
-        notifyLocalDbChange(tableName, primKey);
+
+      table.hook('deleting', (primKey, _obj, trans) => {
+        const localId = typeof primKey === 'string' ? primKey : String(primKey ?? '');
+        if (!localId || shouldIgnoreLocalMutation(tableName, localId)) {
+          return;
+        }
+        queueForTransaction(trans, {
+          tableName,
+          localId,
+          op: 'delete',
+          updatedAt: new Date().toISOString(),
+        });
       });
     }
   }
@@ -301,6 +458,8 @@ export async function resetDatabaseToBlank(): Promise<void> {
         db.productPrices,
         db.wishlistCategories,
         db.wishlistItems,
+        db.syncOutbox,
+        db.syncMeta,
       ],
       async () => {
         await Promise.all([
@@ -314,6 +473,8 @@ export async function resetDatabaseToBlank(): Promise<void> {
           db.productPrices.clear(),
           db.wishlistCategories.clear(),
           db.wishlistItems.clear(),
+          db.syncOutbox.clear(),
+          db.syncMeta.clear(),
         ]);
         await db.categories.bulkAdd(createDefaultCategories());
         await db.settings.bulkPut([

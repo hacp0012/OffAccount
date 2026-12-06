@@ -1,27 +1,31 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { ZenbaseDocument, ZenbaseRealtimeStatus } from '@hacp0012/zenbase-sdk';
+import { useLiveQuery } from 'dexie-react-hooks';
+import type { ZenbaseRealtimeDbEvent, ZenbaseRealtimeStatus } from '@hacp0012/zenbase-sdk';
+import { db } from '../db/database';
 import { useAuth } from './AuthContext';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import { zb } from '../lib/zenbase';
 import type { MergeResult } from '../utils/mergeDatabases';
 import {
-  applyRealtimeSnapshotRecord,
-  fetchCloudSnapshotMeta,
+  applyRealtimeDeletionEvent,
+  applyRealtimeEntityEvent,
+  fetchCloudTableCounts,
   getOrCreateDeviceId,
   pushLocalToCloud,
   readCachedCloudMeta,
   restoreLocalFromCloud,
-  SYNC_COLLECTION,
+  SYNC_DELETIONS_COLLECTION,
+  SYNC_TABLES,
   syncBidirectionalWithCloud,
-  type CloudSnapshotMeta,
-  type CloudSyncSnapshotDoc,
+  type CloudDeletionDoc,
+  type CloudEntityDoc,
+  type CloudSyncMeta,
 } from '../services/cloudSyncService';
 import {
   ensureLocalStoreIsolatedForUser,
   LAST_SYNC_KEY_PREFIX,
 } from '../services/accountIsolation';
 import {
-  readPersistedDirtyFlag,
   subscribeLocalDbChanges,
   writePersistedDirtyFlag,
 } from '../services/localMutationTracker';
@@ -30,11 +34,14 @@ export type CloudSyncStatus = 'idle' | 'syncing' | 'success' | 'error';
 export type CloudSyncMode = 'bidirectional' | 'push' | 'pull';
 
 const AUTO_SYNC_KEY = 'offaccount_cloud_auto_sync';
-const AUTO_PUSH_DEBOUNCE_MS = 6_000;
-const AUTO_PUSH_MAX_WAIT_MS = 30_000;
-const REALTIME_APPLY_DEBOUNCE_MS = 350;
-const RECONNECT_COOLDOWN_MS = 15_000;
-const MIN_OFFLINE_DURATION_FOR_PULL_MS = 10_000;
+const AUTO_PUSH_DEBOUNCE_MS = 1_500;
+const AUTO_PUSH_MAX_WAIT_MS = 10_000;
+const RECONNECT_COOLDOWN_MS = 10_000;
+const MIN_OFFLINE_DURATION_FOR_PULL_MS = 5_000;
+
+type QueuedRealtimeEvent =
+  | { kind: 'entity'; collectionName: string; event: ZenbaseRealtimeDbEvent<CloudEntityDoc> }
+  | { kind: 'deletion'; event: ZenbaseRealtimeDbEvent<CloudDeletionDoc> };
 
 function readAutoSyncPreference(): boolean {
   try {
@@ -70,11 +77,12 @@ interface CloudSyncContextValue {
   lastSyncedAt: string | null;
   lastSyncMode: CloudSyncMode | null;
   lastMergeResult: MergeResult | null;
-  cloudMeta: CloudSnapshotMeta | null;
+  cloudMeta: CloudSyncMeta | null;
   isCheckingCloud: boolean;
   autoSync: boolean;
   realtimeStatus: ZenbaseRealtimeStatus;
   hasPendingChanges: boolean;
+  pendingOutboxCount: number;
   deviceId: string;
   isOnline: boolean;
   setAutoSync: (enabled: boolean) => void;
@@ -91,6 +99,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const { user, isAuthenticated, isLoading: isAuthLoading, isConfigured, sessionVersion } = useAuth();
   const isOnline = useOnlineStatus();
   const deviceId = useMemo(() => getOrCreateDeviceId(), []);
+  const pendingOutboxCount = useLiveQuery(() => db.syncOutbox.count(), [], 0) ?? 0;
 
   const [status, setStatus] = useState<CloudSyncStatus>('idle');
   const [statusMessage, setStatusMessage] = useState<string>('Prêt pour la synchronisation cloud.');
@@ -98,25 +107,34 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [lastSyncMode, setLastSyncMode] = useState<CloudSyncMode | null>(null);
   const [lastMergeResult, setLastMergeResult] = useState<MergeResult | null>(null);
-  const [cloudMeta, setCloudMeta] = useState<CloudSnapshotMeta | null>(null);
+  const [cloudMeta, setCloudMeta] = useState<CloudSyncMeta | null>(null);
   const [isCheckingCloud, setIsCheckingCloud] = useState<boolean>(false);
   const [autoSync, setAutoSyncState] = useState<boolean>(() => readAutoSyncPreference());
   const [realtimeStatus, setRealtimeStatus] = useState<ZenbaseRealtimeStatus>('disconnected');
-  const [hasPendingChanges, setHasPendingChanges] = useState<boolean>(false);
+
+  const hasPendingChanges = isAuthenticated && pendingOutboxCount > 0;
+  const hasPendingChangesRef = useRef<boolean>(hasPendingChanges);
+  useEffect(() => {
+    hasPendingChangesRef.current = hasPendingChanges;
+    if (user?.id) {
+      writePersistedDirtyFlag(user.id, pendingOutboxCount > 0);
+    }
+  }, [hasPendingChanges, pendingOutboxCount, user?.id]);
 
   const syncingRef = useRef<boolean>(false);
   const sessionVersionRef = useRef<number>(sessionVersion);
   const initializedSessionRef = useRef<string | null>(null);
   const offlineSinceRef = useRef<number | null>(isOnline ? null : Date.now());
   const lastAutoSyncAtRef = useRef<number>(0);
-  const hasPendingChangesRef = useRef<boolean>(false);
 
-  // Timers de debounce / batching pour les écritures locales et événements Realtime
+  // Timers debounce / batching pour le flush de l'outbox locale
   const debouncePushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const maxWaitPushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const realtimeApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pendingRealtimeRecordRef = useRef<ZenbaseDocument<CloudSyncSnapshotDoc> | null>(null);
   const flushAfterSyncRef = useRef<boolean>(false);
+
+  // File FIFO pour traiter séquentiellement les événements Realtime sans jamais en perdre
+  const realtimeQueueRef = useRef<QueuedRealtimeEvent[]>([]);
+  const drainingRealtimeRef = useRef<boolean>(false);
 
   const clearScheduledPushes = useCallback(() => {
     if (debouncePushTimerRef.current) {
@@ -129,30 +147,14 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   }, []);
 
-  const clearScheduledRealtimeApply = useCallback(() => {
-    if (realtimeApplyTimerRef.current) {
-      clearTimeout(realtimeApplyTimerRef.current);
-      realtimeApplyTimerRef.current = null;
-    }
-    pendingRealtimeRecordRef.current = null;
-  }, []);
-
-  const updatePendingChanges = useCallback((userId: string | undefined, dirty: boolean) => {
-    hasPendingChangesRef.current = dirty;
-    setHasPendingChanges(dirty);
-    if (userId) {
-      writePersistedDirtyFlag(userId, dirty);
-    }
-  }, []);
-
   useEffect(() => {
     sessionVersionRef.current = sessionVersion;
-    // Toute rotation de session (déconnexion, changement de compte, suppression) annule le verrou et les timers
     syncingRef.current = false;
     flushAfterSyncRef.current = false;
+    realtimeQueueRef.current = [];
+    drainingRealtimeRef.current = false;
     clearScheduledPushes();
-    clearScheduledRealtimeApply();
-  }, [sessionVersion, clearScheduledPushes, clearScheduledRealtimeApply]);
+  }, [sessionVersion, clearScheduledPushes]);
 
   const setAutoSync = useCallback((enabled: boolean) => {
     setAutoSyncState(enabled);
@@ -175,7 +177,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       const expectedSession = sessionVersionRef.current;
       setIsCheckingCloud(true);
       try {
-        const { meta, error: fetchError } = await fetchCloudSnapshotMeta(user.id, { force });
+        const { meta, error: fetchError } = await fetchCloudTableCounts(user.id, { force, deviceId });
         if (sessionVersionRef.current !== expectedSession) return;
         if (fetchError) {
           setError(fetchError);
@@ -191,10 +193,9 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
     },
-    [user, isConfigured, isOnline],
+    [user, isConfigured, isOnline, deviceId],
   );
 
-  // Déclarée en ref pour pouvoir enchaîner un événement Realtime ou un push en attente juste après un sync
   const processDeferredWorkRef = useRef<() => void>(() => {});
 
   const syncNow = useCallback(async (): Promise<boolean> => {
@@ -223,10 +224,9 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     syncingRef.current = true;
     setStatus('syncing');
     setError(null);
-    setStatusMessage('Vérification de l’identité et synchronisation avec Zenbase…');
+    setStatusMessage('Synchronisation incrémentale des tables avec Zenbase…');
 
     try {
-      // Vérification d'isolation stricte avant toute synchronisation ascendante
       await ensureLocalStoreIsolatedForUser(user.id);
       if (sessionVersionRef.current !== expectedSession) return false;
 
@@ -247,22 +247,32 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLastSyncMode(result.restoredCleanly ? 'pull' : 'bidirectional');
       setLastMergeResult(result.mergeResult);
       writeLastSyncedAt(user.id, nowIso);
-      updatePendingChanges(user.id, false);
       setStatus('success');
-      setStatusMessage(
-        result.restoredCleanly
-          ? 'Données de votre compte chargées proprement depuis le cloud Zenbase.'
-          : result.skippedUpload
-            ? result.mergeResult &&
-              (result.mergeResult.added > 0 ||
-                result.mergeResult.updated > 0 ||
-                result.mergeResult.deleted > 0)
-              ? 'Modifications cloud appliquées localement (aucun renvoi nécessaire).'
-              : 'Données déjà à jour avec le cloud Zenbase.'
-            : result.hadRemote
-              ? 'Données locales et cloud fusionnées avec succès.'
-              : 'Première sauvegarde cloud créée avec succès.',
-      );
+
+      const totalApplied = result.mergeResult
+        ? result.mergeResult.added + result.mergeResult.updated + result.mergeResult.deleted
+        : 0;
+
+      if (result.migratedFromLegacy) {
+        setStatusMessage('Données migrées vers la synchronisation par table avec succès.');
+      } else if (result.restoredCleanly) {
+        setStatusMessage('Données de votre compte chargées depuis le cloud Zenbase.');
+      } else if (result.pushedCount > 0 && totalApplied > 0) {
+        setStatusMessage(
+          `Synchronisé : ${result.pushedCount} envoi${result.pushedCount > 1 ? 's' : ''} et ${totalApplied} mise${totalApplied > 1 ? 's' : ''} à jour reçue${totalApplied > 1 ? 's' : ''}.`,
+        );
+      } else if (result.pushedCount > 0) {
+        setStatusMessage(
+          `${result.pushedCount} modification${result.pushedCount > 1 ? 's' : ''} envoyée${result.pushedCount > 1 ? 's' : ''} vers Zenbase.`,
+        );
+      } else if (totalApplied > 0) {
+        setStatusMessage(
+          `${totalApplied} changement${totalApplied > 1 ? 's' : ''} cloud appliqué${totalApplied > 1 ? 's' : ''} localement.`,
+        );
+      } else {
+        setStatusMessage('Toutes vos tables sont à jour avec Zenbase.');
+      }
+
       return true;
     } catch (err) {
       if (sessionVersionRef.current !== expectedSession) return false;
@@ -277,7 +287,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         processDeferredWorkRef.current();
       }
     }
-  }, [user, isConfigured, isOnline, deviceId, clearScheduledPushes, updatePendingChanges]);
+  }, [user, isConfigured, isOnline, deviceId, clearScheduledPushes]);
 
   const pushToCloud = useCallback(
     async (force = true): Promise<boolean> => {
@@ -301,7 +311,11 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       syncingRef.current = true;
       setStatus('syncing');
       setError(null);
-      setStatusMessage('Envoi des modifications locales vers Zenbase…');
+      setStatusMessage(
+        force
+          ? 'Alignement des tables serveur sur la base locale…'
+          : 'Envoi des éléments modifiés vers Zenbase…',
+      );
 
       try {
         const result = await pushLocalToCloud(user, deviceId, { force });
@@ -321,12 +335,18 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         setLastSyncMode('push');
         setLastMergeResult(null);
         writeLastSyncedAt(user.id, nowIso);
-        updatePendingChanges(user.id, false);
         setStatus('success');
+
+        const upserts = result.pushedCount ?? 0;
+        const deletes = result.deletedCount ?? 0;
+        const total = upserts + deletes;
+
         setStatusMessage(
-          result.skipped
+          result.skipped || total === 0
             ? 'Aucune nouvelle modification à envoyer (déjà à jour).'
-            : 'Données locales envoyées vers le cloud Zenbase.',
+            : force
+              ? `Tables cloud alignées (${upserts} envoyé${upserts > 1 ? 's' : ''}, ${deletes} supprimé${deletes > 1 ? 's' : ''}).`
+              : `${total} changement${total > 1 ? 's' : ''} synchronisé${total > 1 ? 's' : ''} avec Zenbase.`,
         );
         return true;
       } catch (err) {
@@ -342,7 +362,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         }
       }
     },
-    [user, isConfigured, isOnline, deviceId, clearScheduledPushes, updatePendingChanges],
+    [user, isConfigured, isOnline, deviceId, clearScheduledPushes],
   );
 
   const pullFromCloud = useCallback(async (): Promise<boolean> => {
@@ -359,7 +379,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     syncingRef.current = true;
     setStatus('syncing');
     setError(null);
-    setStatusMessage('Restauration des données depuis Zenbase…');
+    setStatusMessage('Restauration des tables depuis Zenbase…');
 
     try {
       const result = await restoreLocalFromCloud(user);
@@ -379,9 +399,8 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setLastSyncMode('pull');
       setLastMergeResult(null);
       writeLastSyncedAt(user.id, nowIso);
-      updatePendingChanges(user.id, false);
       setStatus('success');
-      setStatusMessage('Base locale restaurée depuis votre sauvegarde cloud Zenbase.');
+      setStatusMessage('Base locale restaurée depuis vos tables cloud Zenbase.');
       return true;
     } catch (err) {
       if (sessionVersionRef.current !== expectedSession) return false;
@@ -395,50 +414,69 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         processDeferredWorkRef.current();
       }
     }
-  }, [user, isConfigured, isOnline, clearScheduledPushes, updatePendingChanges]);
+  }, [user, isConfigured, isOnline, clearScheduledPushes]);
 
-  const applyPendingRealtimeRecord = useCallback(async () => {
-    const record = pendingRealtimeRecordRef.current;
-    if (!record || !user || !isConfigured || !isOnline) return;
-    if (syncingRef.current) return;
+  const drainRealtimeQueue = useCallback(async () => {
+    if (drainingRealtimeRef.current || syncingRef.current) return;
+    if (!user || !isConfigured || !isOnline) return;
+    if (realtimeQueueRef.current.length === 0) return;
 
-    pendingRealtimeRecordRef.current = null;
+    drainingRealtimeRef.current = true;
     const expectedSession = sessionVersionRef.current;
-    syncingRef.current = true;
 
     try {
-      const result = await applyRealtimeSnapshotRecord(user, deviceId, record);
-      if (sessionVersionRef.current !== expectedSession) return;
+      let appliedCount = 0;
+      let lastMeta: CloudSyncMeta | null = null;
+      let lastAction: 'added' | 'updated' | 'deleted' | undefined;
 
-      if (result.meta) {
-        setCloudMeta(result.meta);
+      while (realtimeQueueRef.current.length > 0) {
+        if (sessionVersionRef.current !== expectedSession) return;
+        const next = realtimeQueueRef.current.shift();
+        if (!next) break;
+
+        const res =
+          next.kind === 'entity'
+            ? await applyRealtimeEntityEvent(user, deviceId, next.collectionName, next.event)
+            : await applyRealtimeDeletionEvent(user, deviceId, next.event);
+
+        if (sessionVersionRef.current !== expectedSession) return;
+        if (res.meta) lastMeta = res.meta;
+        if (res.applied) {
+          appliedCount += 1;
+          lastAction = res.action;
+        }
       }
 
-      if (result.error) {
-        setError(result.error);
-        return;
+      if (lastMeta) {
+        setCloudMeta(lastMeta);
       }
 
-      if (result.applied) {
-        const nowIso = result.meta?.syncedAt ?? new Date().toISOString();
+      if (appliedCount > 0) {
+        const nowIso = lastMeta?.syncedAt ?? new Date().toISOString();
         lastAutoSyncAtRef.current = Date.now();
         setLastSyncedAt(nowIso);
-        setLastSyncMode(result.restoredCleanly ? 'pull' : 'bidirectional');
-        setLastMergeResult(result.mergeResult);
+        setLastSyncMode('bidirectional');
         writeLastSyncedAt(user.id, nowIso);
-        updatePendingChanges(user.id, false);
         setStatus('success');
-        setStatusMessage('Mise à jour temps réel reçue depuis un autre appareil.');
+        setStatusMessage(
+          appliedCount === 1
+            ? lastAction === 'deleted'
+              ? 'Suppression temps réel appliquée depuis un autre appareil.'
+              : 'Mise à jour temps réel reçue depuis un autre appareil.'
+            : `${appliedCount} mises à jour temps réel appliquées.`,
+        );
       }
     } catch {
       // Ne pas afficher d'erreur bloquante sur un événement temps réel ponctuel
     } finally {
       if (sessionVersionRef.current === expectedSession) {
-        syncingRef.current = false;
-        processDeferredWorkRef.current();
+        drainingRealtimeRef.current = false;
+        if (realtimeQueueRef.current.length > 0 && !syncingRef.current) {
+          void drainRealtimeQueue();
+        }
       }
     }
-  }, [user, isConfigured, isOnline, deviceId, updatePendingChanges]);
+  }, [user, isConfigured, isOnline, deviceId]);
 
   const scheduleDebouncedPush = useCallback(() => {
     if (!isAuthenticated || !user || !autoSync || !isOnline || !isConfigured) return;
@@ -449,7 +487,6 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
     const triggerFlush = () => {
       clearScheduledPushes();
-      if (!hasPendingChangesRef.current) return;
       void pushToCloud(false);
     };
 
@@ -462,23 +499,21 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   useEffect(() => {
     processDeferredWorkRef.current = () => {
-      if (pendingRealtimeRecordRef.current) {
-        void applyPendingRealtimeRecord();
-        return;
+      if (realtimeQueueRef.current.length > 0) {
+        void drainRealtimeQueue();
       }
       if (flushAfterSyncRef.current && hasPendingChangesRef.current) {
         flushAfterSyncRef.current = false;
         scheduleDebouncedPush();
       }
     };
-  }, [applyPendingRealtimeRecord, scheduleDebouncedPush]);
+  }, [drainRealtimeQueue, scheduleDebouncedPush]);
 
-  // 1. Écoute des mutations locales Dexie -> dirty flag + regroupement (debounce/batching)
+  // 1. Écoute des écritures dans `syncOutbox` -> envoi granulaire rapide (debounce 1.5s)
   useEffect(() => {
     if (!isAuthenticated || !user) return;
 
     const unsubscribe = subscribeLocalDbChanges(() => {
-      updatePendingChanges(user.id, true);
       if (autoSync && isOnline && isConfigured) {
         scheduleDebouncedPush();
       }
@@ -487,16 +522,17 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     return () => {
       unsubscribe();
     };
-  }, [isAuthenticated, user, autoSync, isOnline, isConfigured, updatePendingChanges, scheduleDebouncedPush]);
+  }, [isAuthenticated, user, autoSync, isOnline, isConfigured, scheduleDebouncedPush]);
 
-  // 2. Initialisation de session (attend la fin du bootstrap Auth -> 0 double synchronisation)
+  // 2. Initialisation de session (attend la fin du bootstrap Auth -> 0 double synchro)
   useEffect(() => {
     if (isAuthLoading) return;
 
     if (!isAuthenticated || !user) {
       syncingRef.current = false;
+      realtimeQueueRef.current = [];
+      drainingRealtimeRef.current = false;
       clearScheduledPushes();
-      clearScheduledRealtimeApply();
       setCloudMeta(null);
       setLastSyncedAt(null);
       setLastMergeResult(null);
@@ -505,7 +541,6 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setError(null);
       setIsCheckingCloud(false);
       setRealtimeStatus('disconnected');
-      updatePendingChanges(undefined, false);
       setStatusMessage('Connectez-vous pour activer la synchronisation cloud.');
       initializedSessionRef.current = null;
       return;
@@ -516,15 +551,12 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return;
     }
 
-    // Hydratation immédiate depuis le cache local (0 appel serveur)
     const cachedMeta = readCachedCloudMeta(user.id);
-    const persistedDirty = readPersistedDirtyFlag(user.id);
     setCloudMeta(cachedMeta);
     setLastMergeResult(null);
     setLastSyncMode(null);
     setError(null);
     setLastSyncedAt(readLastSyncedAt(user.id) ?? cachedMeta?.syncedAt ?? null);
-    updatePendingChanges(user.id, persistedDirty);
 
     if (!isOnline || !isConfigured) {
       return;
@@ -547,71 +579,98 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     syncNow,
     checkCloudStatus,
     clearScheduledPushes,
-    clearScheduledRealtimeApply,
-    updatePendingChanges,
   ]);
 
-  // 3. Abonnement Realtime SDK v1.5.0 (WebSocket multiplexé, 0 polling HTTP)
+  // 3. Abonnement Zenbase Realtime multiplexé sur les 10 collections `oa_*` + `oa_sync_deletions`
   useEffect(() => {
     if (isAuthLoading || !zb || !isAuthenticated || !user || !isConfigured || !isOnline || !autoSync) {
       if (zb && (!isAuthenticated || !isOnline || !autoSync)) {
         zb.realtime.disconnect();
       }
       setRealtimeStatus('disconnected');
-      clearScheduledRealtimeApply();
+      realtimeQueueRef.current = [];
       return;
     }
 
     let cancelled = false;
-    let unsubscribeDb: (() => void) | null = null;
+    const unsubscribers: Array<() => void> = [];
+
     const unsubscribeStatus = zb.realtime.onStatusChange((nextStatus) => {
       if (!cancelled) {
         setRealtimeStatus(nextStatus);
       }
     });
-
     setRealtimeStatus(zb.realtime.getStatus());
 
-    void zb
-      .collection<CloudSyncSnapshotDoc>(SYNC_COLLECTION)
-      .where('user_id', '==', user.id)
-      .subscribe(
-        (event) => {
-          if (cancelled) return;
-          if (event.event !== 'record.created' && event.event !== 'record.updated') return;
-          if (!event.record || event.record.device_id === deviceId) return;
+    const subscribeAll = async () => {
+      try {
+        const entityPromises = SYNC_TABLES.map(({ collectionName }) =>
+          zb!
+            .collection<CloudEntityDoc>(collectionName)
+            .where('user_id', '==', user.id)
+            .subscribe(
+              (event) => {
+                if (cancelled) return;
+                if (
+                  event.event !== 'record.created' &&
+                  event.event !== 'record.updated' &&
+                  event.event !== 'record.deleted'
+                ) {
+                  return;
+                }
+                if (event.record && event.record.device_id === deviceId) return;
+                realtimeQueueRef.current.push({
+                  kind: 'entity',
+                  collectionName,
+                  event,
+                });
+                void drainRealtimeQueue();
+              },
+              { events: ['record.created', 'record.updated', 'record.deleted'] },
+            ),
+        );
 
-          pendingRealtimeRecordRef.current = event.record;
-          if (realtimeApplyTimerRef.current) {
-            clearTimeout(realtimeApplyTimerRef.current);
-          }
-          realtimeApplyTimerRef.current = setTimeout(() => {
-            realtimeApplyTimerRef.current = null;
-            void applyPendingRealtimeRecord();
-          }, REALTIME_APPLY_DEBOUNCE_MS);
-        },
-        { events: ['record.created', 'record.updated'] },
-      )
-      .then((unsub) => {
+        const deletionsPromise = zb!
+          .collection<CloudDeletionDoc>(SYNC_DELETIONS_COLLECTION)
+          .where('user_id', '==', user.id)
+          .subscribe(
+            (event) => {
+              if (cancelled) return;
+              if (event.event !== 'record.created' && event.event !== 'record.updated') return;
+              if (event.record && event.record.device_id === deviceId) return;
+              realtimeQueueRef.current.push({
+                kind: 'deletion',
+                event,
+              });
+              void drainRealtimeQueue();
+            },
+            { events: ['record.created', 'record.updated'] },
+          );
+
+        const subs = await Promise.all([...entityPromises, deletionsPromise]);
         if (cancelled) {
-          unsub();
+          for (const unsub of subs) unsub();
         } else {
-          unsubscribeDb = unsub;
+          unsubscribers.push(...subs);
         }
-      })
-      .catch(() => {
-        // Repli silencieux si Realtime est désactivé ou indisponible côté serveur
+      } catch {
         if (!cancelled) {
           setRealtimeStatus('error');
         }
-      });
+      }
+    };
+
+    void subscribeAll();
 
     return () => {
       cancelled = true;
       unsubscribeStatus();
-      clearScheduledRealtimeApply();
-      if (unsubscribeDb) {
-        unsubscribeDb();
+      for (const unsub of unsubscribers) {
+        try {
+          unsub();
+        } catch {
+          // Ignore unsubscribe errors
+        }
       }
     };
   }, [
@@ -622,11 +681,10 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     isOnline,
     autoSync,
     deviceId,
-    applyPendingRealtimeRecord,
-    clearScheduledRealtimeApply,
+    drainRealtimeQueue,
   ]);
 
-  // 4. Synchronisation intelligente au retour en ligne (avec cooldown anti-rebond)
+  // 4. Synchronisation intelligente au retour en ligne
   useEffect(() => {
     if (!isOnline) {
       if (offlineSinceRef.current === null) {
@@ -662,7 +720,6 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       return;
     }
 
-    // Aucun changement local : éviter un appel serveur sur une micro-coupure réseau
     if (
       offlineDurationMs >= MIN_OFFLINE_DURATION_FOR_PULL_MS &&
       elapsedSinceLastSync >= RECONNECT_COOLDOWN_MS
@@ -681,7 +738,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     clearScheduledPushes,
   ]);
 
-  // 5. Envoi immédiat des modifications locales en attente si l'utilisateur quitte l'onglet
+  // 5. Envoi immédiat des éléments en outbox si l'utilisateur quitte l'onglet
   useEffect(() => {
     if (typeof document === 'undefined') return;
 
@@ -706,13 +763,11 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [autoSync, isOnline, isAuthenticated, user, isConfigured, pushToCloud]);
 
-  // Nettoyage des timers au démontage
   useEffect(() => {
     return () => {
       clearScheduledPushes();
-      clearScheduledRealtimeApply();
     };
-  }, [clearScheduledPushes, clearScheduledRealtimeApply]);
+  }, [clearScheduledPushes]);
 
   return (
     <CloudSyncContext.Provider
@@ -728,6 +783,7 @@ export const CloudSyncProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         autoSync,
         realtimeStatus,
         hasPendingChanges,
+        pendingOutboxCount,
         deviceId,
         isOnline,
         setAutoSync,

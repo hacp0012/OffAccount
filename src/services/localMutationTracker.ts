@@ -1,8 +1,10 @@
+import type { SyncOutboxOp, SyncTableName } from './syncTypes';
+
 /**
- * Suivi léger des mutations locales IndexedDB (Dexie) pour la synchronisation optimisée.
- * Permet de détecter si l'utilisateur a réellement modifié des données locales
- * (dirty flag) afin d'éviter tout appel serveur inutile et de regrouper (debounce/batch)
- * plusieurs écritures rapprochées en un seul envoi cloud.
+ * Suivi granulaire des mutations locales IndexedDB (Dexie) pour la synchronisation par table.
+ * Permet :
+ * - d'ignorer les écritures internes (pull distant, restauration, purge, initialisation) via `runWithoutDirtyTracking` ;
+ * - de notifier le contexte React dès qu'une ou plusieurs entrées ont été écrites dans `syncOutbox`.
  */
 
 export const DIRTY_FLAG_KEY_PREFIX = 'offaccount_cloud_dirty_';
@@ -17,16 +19,23 @@ export const SYSTEM_SETTING_IDS = new Set([
   'cloud_sync_owner',
 ]);
 
-type LocalChangeListener = (tableName: string) => void;
+export interface LocalMutationEvent {
+  tableName: SyncTableName;
+  localId: string;
+  op: SyncOutboxOp;
+  updatedAt: string;
+}
+
+type LocalChangeListener = (events: LocalMutationEvent[]) => void;
 
 let suppressDepth = 0;
 let notificationScheduled = false;
-let pendingTableName = '';
+let pendingEvents: LocalMutationEvent[] = [];
 const listeners = new Set<LocalChangeListener>();
 
 /**
  * Exécute une opération interne (fusion distante, restauration, purge, initialisation)
- * sans marquer la base locale comme modifiée par l'utilisateur.
+ * sans enregistrer d'entrée dans `syncOutbox` ni marquer la base comme modifiée.
  */
 export async function runWithoutDirtyTracking<T>(fn: () => Promise<T>): Promise<T> {
   suppressDepth += 1;
@@ -41,33 +50,38 @@ export function isDirtyTrackingSuppressed(): boolean {
   return suppressDepth > 0;
 }
 
-/**
- * Appelé par les hooks Dexie lorsqu'une table métier locale est modifiée.
- * Coalesce plusieurs mutations synchrones dans une même micro-tâche.
- */
-export function notifyLocalDbChange(tableName: string, primaryKey?: unknown): void {
-  if (suppressDepth > 0) return;
-
+export function shouldIgnoreLocalMutation(tableName: string, primaryKey?: unknown): boolean {
+  if (suppressDepth > 0) return true;
   if (
     tableName === 'settings' &&
     typeof primaryKey === 'string' &&
     SYSTEM_SETTING_IDS.has(primaryKey)
   ) {
-    return;
+    return true;
   }
+  return false;
+}
 
-  pendingTableName = tableName;
+/**
+ * Notifie les abonnés qu'une ou plusieurs mutations ont été persistées dans `syncOutbox`.
+ * Coalesce plusieurs notifications rapprochées dans la même micro-tâche.
+ */
+export function emitLocalOutboxCommitted(events: LocalMutationEvent[]): void {
+  if (events.length === 0) return;
+  pendingEvents.push(...events);
+
   if (notificationScheduled) return;
   notificationScheduled = true;
 
   const flush = () => {
     notificationScheduled = false;
-    const changedTable = pendingTableName;
+    const batch = pendingEvents;
+    pendingEvents = [];
     for (const listener of listeners) {
       try {
-        listener(changedTable);
+        listener(batch);
       } catch {
-        // Ne jamais interrompre une transaction Dexie à cause d'un écouteur
+        // Ne jamais interrompre l'exécution applicative à cause d'un écouteur
       }
     }
   };

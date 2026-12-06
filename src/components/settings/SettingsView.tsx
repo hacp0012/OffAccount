@@ -51,7 +51,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
   const { currency, currencyInfo, setCurrency } = useAppCurrency();
   const { theme, resolvedTheme, setTheme } = useTheme();
   const { user, isAuthenticated } = useAuth();
-  const { lastSyncedAt, status: cloudSyncStatus } = useCloudSync();
+  const { lastSyncedAt, status: cloudSyncStatus, isOnline, autoSync, pushToCloud } = useCloudSync();
   const navigate = useNavigate();
   const location = useLocation();
   const isAdvanced = location.pathname === '/settings/advanced';
@@ -121,6 +121,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
       }
 
       const result = await importDatabaseFromJSON(text);
+      if (result.success && isAuthenticated && isOnline && autoSync) {
+        void pushToCloud(true);
+      }
       setNotification({
         type: result.success ? 'success' : 'error',
         message: result.message,
@@ -140,6 +143,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
     try {
       await resetDatabaseToBlank();
       await seedDemoData();
+      if (isAuthenticated && isOnline && autoSync) {
+        void pushToCloud(true);
+      }
       setShowDemoResetConfirm(false);
       setNotification({
         type: 'success',
@@ -156,6 +162,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ stats }) => {
   const executeClearAll = async () => {
     try {
       await resetDatabaseToBlank();
+      if (isAuthenticated && isOnline && autoSync) {
+        void pushToCloud(true);
+      }
       setShowClearConfirm(false);
       setNotification({
         type: 'success',
